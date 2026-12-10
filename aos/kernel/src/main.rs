@@ -4,9 +4,10 @@
 use boot_protocol::BootInfo;
 use core::arch::asm;
 use core::ptr::{copy_nonoverlapping, read_unaligned, write_bytes, write_volatile};
-use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
 
 mod gfx;
+mod drivers;
 mod io;
 mod oobe;
 mod setup;
@@ -537,10 +538,14 @@ pub extern "sysv64" fn kernel_main(info_ptr: *const BootInfo) -> ! {
         disk = read_root_info();
     }
     oobe::load(disk);
+    drivers::load(disk, oobe::pending());
     serial_write(b"AOS kernel version ");
     serial_write(update::kernel_version().as_bytes());
-    serial_write(if info.kernel_source == 1 { b" (installed by AOS Update)\r\n" }
-                 else { b" (built into loader)\r\n" });
+    serial_write(match info.kernel_source {
+        1 => b" (installed by AOS Update)\r\n",
+        2 => b" (test update)\r\n",
+        _ => b" (built into loader)\r\n",
+    });
     if disk.is_some() {
         if USE_RAM_DISK.load(Ordering::Relaxed) {
             serial_write(b"AOS FAT12 volume found in RAM\r\n");
@@ -562,11 +567,13 @@ pub extern "sysv64" fn kernel_main(info_ptr: *const BootInfo) -> ! {
     render_desktop(info, disk);
     compositor_present(info, None);
     serial_write(b"Framebuffer painted by kernel\r\n");
-    let mouse_ready = ps2_enable_mouse();
+    // Installable drivers start only once first setup has installed them.
+    let mut mouse_ready = drivers::installed(drivers::PS2_MOUSE) && ps2_enable_mouse();
     if mouse_ready { serial_write(b"PS/2 mouse enabled\r\n"); }
-    let absolute_mouse = mouse_ready && vmmouse_enable();
+    let mut absolute_mouse = mouse_ready && drivers::installed(drivers::ABSOLUTE_POINTER)
+        && vmmouse_enable();
     if absolute_mouse { serial_write(b"QEMU absolute mouse enabled\r\n"); }
-    store_serial_init();
+    if drivers::installed(drivers::BRIDGE) { store_serial_init(); }
     let mut mouse = Mouse::new(info);
     if mouse_ready { mouse.draw(info); }
     let mut selected = 0usize;
@@ -591,7 +598,8 @@ pub extern "sysv64" fn kernel_main(info_ptr: *const BootInfo) -> ! {
     let mut terminal_last_length = 0usize;
     let mut terminal_output = [0u8; 2048];
     let mut terminal_output_length = 0usize;
-    for part in [&b"AOS "[..], update::kernel_version().as_bytes(),
+    let mut preview = [0u8; 32];
+    for part in [&b"AOS "[..], update::running_label(&mut preview).as_bytes(),
                  b" x86_64 UEFI  -  Type 'help' or 'neofetch'\n"] {
         terminal_append(&mut terminal_output, &mut terminal_output_length, part);
     }
@@ -613,6 +621,7 @@ pub extern "sysv64" fn kernel_main(info_ptr: *const BootInfo) -> ! {
     let mut oobe_open = oobe::pending();
     if oobe_open {
         serial_write(b"AOS OOBE started\r\n");
+        CURSOR_HIDDEN.store(true, Ordering::Relaxed);
         oobe::render(info, &aos_oobe);
         compositor_present(info, None);
     }
@@ -621,7 +630,7 @@ pub extern "sysv64" fn kernel_main(info_ptr: *const BootInfo) -> ! {
     let mut start_selection = 0usize;
     let mut last_frame = TICKS.load(Ordering::Relaxed);
     let mut last_clock_check = last_frame;
-    let mut clock_minute = read_clock().1;
+    let mut clock_minute = if drivers::installed(drivers::CLOCK) { read_clock().1 } else { 0 };
     macro_rules! redraw_current_window {
         () => {{
             paint_wallpaper(info);
@@ -687,6 +696,35 @@ pub extern "sysv64" fn kernel_main(info_ptr: *const BootInfo) -> ! {
                     aos_oobe.updates_checked(aos_update.state);
                     oobe::render(info, &aos_oobe);
                 }
+                oobe::Action::InstallDriver(index) => {
+                    let (bit, name, _) = drivers::INSTALLABLE[index];
+                    let found = match bit {
+                        drivers::PS2_MOUSE => { mouse_ready = ps2_enable_mouse(); mouse_ready }
+                        drivers::ABSOLUTE_POINTER => {
+                            absolute_mouse = mouse_ready && vmmouse_enable();
+                            absolute_mouse
+                        }
+                        drivers::BRIDGE => {
+                            let present = drivers::bridge_present();
+                            if present { store_serial_init(); }
+                            present
+                        }
+                        _ => drivers::clock_present(),
+                    };
+                    if found { drivers::mark_installed(bit); }
+                    serial_write(if found { b"AOS driver installed: " } else { b"AOS driver skipped, no device: " });
+                    serial_write(name.as_bytes());
+                    serial_write(b"\r\n");
+                    aos_oobe.driver_done(found);
+                    oobe::render(info, &aos_oobe);
+                }
+                oobe::Action::DevicesReady => {
+                    let saved = disk.is_some_and(drivers::save);
+                    disk = read_root_info();
+                    serial_write(if saved { b"AOS devices ready\r\n" } else { b"AOS devices ready, driver list not saved\r\n" });
+                    CURSOR_HIDDEN.store(false, Ordering::Relaxed);
+                    oobe::render(info, &aos_oobe);
+                }
                 oobe::Action::Finish => {
                     CURSOR_HIDDEN.store(false, Ordering::Relaxed);
                     aos_oobe.finish(disk);
@@ -714,7 +752,7 @@ pub extern "sysv64" fn kernel_main(info_ptr: *const BootInfo) -> ! {
     macro_rules! update_action {
         () => {{
             match aos_update.state {
-                update::RESTART => system_restart(),
+                update::RESTART | update::TEST_RESTART => system_restart(),
                 update::AVAILABLE => {
                     let installed = aos_update.install(disk, &mut |state| {
                         update::render(info, state, info.kernel_source);
@@ -761,6 +799,14 @@ pub extern "sysv64" fn kernel_main(info_ptr: *const BootInfo) -> ! {
             WINDOW_VISIBLE.store(true, Ordering::Relaxed);
             redraw_current_window!();
         } }};
+    }
+    if info.kernel_source == 2 && !oobe_open {
+        // The loader booted a test update: pull it out and show the result.
+        aos_update.finish_test(disk);
+        disk = read_root_info();
+        mouse.erase(info);
+        activate_application!(8);
+        mouse.draw(info);
     }
     loop {
         compositor_present(info, if mouse_ready { Some(&mouse) } else { None });
@@ -1421,7 +1467,7 @@ pub extern "sysv64" fn kernel_main(info_ptr: *const BootInfo) -> ! {
             }
             if now.wrapping_sub(last_clock_check) >= 100 {
                 last_clock_check = now;
-                let minute = read_clock().1;
+                let minute = if drivers::installed(drivers::CLOCK) { read_clock().1 } else { 0 };
                 if minute != clock_minute {
                     clock_minute = minute;
                     render_taskbar(info, selected);
@@ -2119,7 +2165,8 @@ fn terminal_command(disk: Option<RootInfo>, info: &BootInfo, line: &[u8], output
     }
     if line == b"ver" || line == b"uname" || line == b"uname -a" {
         let mut len = copy_output(output, b"AOS ");
-        len += copy_output(&mut output[len..], update::kernel_version().as_bytes());
+        let mut preview = [0u8; 32];
+        len += copy_output(&mut output[len..], update::running_label(&mut preview).as_bytes());
         len += copy_output(&mut output[len..], b" x86_64 UEFI freestanding-rust");
         return len;
     }
@@ -2150,6 +2197,9 @@ fn terminal_command(disk: Option<RootInfo>, info: &BootInfo, line: &[u8], output
         len += copy_output(&mut output[len..], &tmp[..n]);
         len += copy_output(&mut output[len..], b" seconds");
         return len;
+    }
+    if line == b"date" && !drivers::installed(drivers::CLOCK) {
+        return copy_output(output, b"date: no clock driver installed");
     }
     if line == b"date" {
         let (hour, minute, day, month, year) = read_clock();
@@ -2253,6 +2303,7 @@ fn store_byte_timeout(timeout: u64) -> Option<u8> {
 
 fn store_fetch_timeout(request: &[u8], output: &mut [u8], first_timeout: u64) -> Option<usize> {
     const PORT: u16 = 0x2f8;
+    if !drivers::installed(drivers::BRIDGE) { return None; }
     // No UART at COM2 reads back 0xFF: fail at once instead of spinning.
     if inb(PORT + 5) == 0xff { return None; }
     for _ in 0..4096 {
@@ -2512,6 +2563,10 @@ fn render_taskbar(info: &BootInfo, selected: usize) {
         if app_id == SHELL_ACTIVE.load(Ordering::Relaxed) && WINDOW_VISIBLE.load(Ordering::Relaxed) {
             rounded_rect(info, left + 16, info.height - 4, 24, 3, 1, [90, 108, 215], 255);
         }
+    }
+    if !drivers::installed(drivers::CLOCK) {
+        mark_dirty(0, y, info.width, TASKBAR_BUFFER_HEIGHT);
+        return;
     }
     let (hour, minute, day, month, year) = read_clock();
     let clock = [b'0' + hour / 10, b'0' + hour % 10, b':',

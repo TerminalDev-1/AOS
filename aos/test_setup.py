@@ -87,6 +87,18 @@ def main():
         assert b"AOS FAT12 volume found on IDE" in log, "installed disk did not boot its data volume"
         assert b"AOS using writable RAM disk" not in log
         wait_log(b"AOS OOBE started")
+        log = serial.read_bytes()
+        assert b"AOS drivers: basic drivers only until first setup" in log
+        assert b"PS/2 mouse enabled" not in log, "the mouse driver started before first setup"
+        wait_log(b"AOS driver installed: PS/2 mouse")
+        time.sleep(.3)
+        m.screenshot(str(OUT / "oobe-devices-preview.png"))
+        wait_log(b"AOS devices ready", timeout=60)
+        log = serial.read_bytes()
+        for driver in (b"QEMU absolute pointer", b"CMOS real-time clock"):
+            assert b"AOS driver installed: " + driver in log, driver
+        # This test machine has no COM2 UART, so the bridge driver finds no device.
+        assert b"AOS driver skipped, no device: AOS bridge" in log
         time.sleep(.5)
         m.screenshot(str(OUT / "oobe-region-preview.png"))
         m.key("down")                       # United States
@@ -129,6 +141,7 @@ def main():
         volume = installed.read(2880 * 512)
     assert b"user=Talmeez Ahmad\ndevice=AOS-TEST\nregion=United Kingdom\n" in volume, \
         "OOBE answers were not saved to SETTINGS.CFG"
+    assert b"ps2mouse\nabsolutepointer\nclock\n" in volume, "DRIVERS.CFG was not saved"
 
     # Later boots go straight to the desktop with the saved profile.
     serial.unlink(missing_ok=True)
@@ -136,7 +149,9 @@ def main():
                  hda=str(disk), extra=extra) as m:
         wait_log(b"Framebuffer painted by kernel", timeout=60)
         time.sleep(1)
-        assert b"AOS OOBE started" not in serial.read_bytes(), "OOBE ran twice"
+        log = serial.read_bytes()
+        assert b"AOS OOBE started" not in log, "OOBE ran twice"
+        assert b"QEMU absolute mouse enabled" in log, "installed drivers did not start"
         m.key("meta_l")
         wait_log(b"AOS Start menu opened")
         m.type("terminal")

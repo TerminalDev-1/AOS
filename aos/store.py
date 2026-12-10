@@ -56,7 +56,7 @@ class UpdateFeed:
     def load_manifest(self):
         manifest = json.loads(self._fetch("manifest.json"))
         version = str(manifest["version"])
-        if not re.fullmatch(r"\d+\.\d+\.\d+", version):
+        if not re.fullmatch(r"preview-\d{4,6}", version):
             raise ValueError("bad version in manifest")
         entries = {}
         for entry in manifest["files"]:

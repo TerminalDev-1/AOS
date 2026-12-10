@@ -4,7 +4,8 @@ Copies aos/out/kernel.elf to updates/KERNEL.ELF and writes
 updates/manifest.json with the kernel's version, size and SHA-256. Commit
 and push the updates/ folder; AOS Update on every machine then sees the
 release through the host bridge, with no rebuild of the ISO needed.
-Bump `version` in aos/kernel/Cargo.toml before building a new release.
+AOS ships previews only: bump the preview build number in
+aos/kernel/src/update.rs (AOS_VERSION_MARKER) before publishing a new one.
 """
 
 import hashlib
@@ -18,7 +19,7 @@ UPDATES = ROOT.parent / "updates"
 
 
 def kernel_version(elf: bytes) -> str:
-    match = re.search(rb"AOS-KERNEL-VERSION:(\d+\.\d+\.\d+)\0", elf)
+    match = re.search(rb"AOS-KERNEL-VERSION:(preview-\d{4,6})\0", elf)
     if not match:
         raise SystemExit("kernel.elf has no AOS version marker; build AOS first")
     return match.group(1).decode()

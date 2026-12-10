@@ -1,5 +1,6 @@
 //! AOS OOBE: the first-boot setup experience after AOS Setup, in the style
-//! of the Windows out-of-box experience. It asks for the region, a device
+//! of the Windows out-of-box experience. It first installs the device
+//! drivers ("Getting devices ready"), then asks for the region, a device
 //! name and the user's name, checks for updates, plays the "Hi" screens and
 //! stores the answers in SETTINGS.CFG on the data volume.
 
@@ -20,6 +21,10 @@ const PAGE_DEVICE: u8 = 1;
 const PAGE_USER: u8 = 2;
 const PAGE_UPDATES: u8 = 3;
 const PAGE_HI: u8 = 4;
+const PAGE_DEVICES: u8 = 5;
+
+/// Ticks each driver stays on screen while it installs.
+const DRIVER_DWELL: u64 = 70;
 
 // ---------------------------------------------------------------- profile
 
@@ -122,17 +127,22 @@ pub(crate) struct Oobe {
     update_result: u8,
     hi_started: u64,
     last_frame: u64,
+    driver_step: usize,
+    drivers_found: usize,
+    step_started: u64,
 }
 
 #[derive(PartialEq, Eq)]
-pub(crate) enum Action { None, Redraw, CheckUpdates, Finish }
+pub(crate) enum Action { None, Redraw, CheckUpdates, InstallDriver(usize), DevicesReady, Finish }
 
 impl Oobe {
     pub(crate) fn new() -> Self {
         let mut device = [0u8; 15];
         device[..6].copy_from_slice(b"AOS-PC");
-        Oobe { page: PAGE_REGION, region: 0, device, device_len: 6, user: [0; 20],
-               user_len: 0, update_result: 0, hi_started: 0, last_frame: 0 }
+        let now = TICKS.load(Ordering::Relaxed);
+        Oobe { page: PAGE_DEVICES, region: 0, device, device_len: 6, user: [0; 20],
+               user_len: 0, update_result: 0, hi_started: now, last_frame: 0,
+               driver_step: 0, drivers_found: 0, step_started: now }
     }
 
     fn can_continue(&self) -> bool {
@@ -164,14 +174,20 @@ impl Oobe {
     }
 
     /// True on the full-screen "Hi" screens, which hide the pointer.
-    pub(crate) fn greeting(&self) -> bool { self.page == PAGE_HI }
+    pub(crate) fn greeting(&self) -> bool { self.page == PAGE_HI || self.page == PAGE_DEVICES }
+
+    /// Called by the kernel after it tried to start driver `index`.
+    pub(crate) fn driver_done(&mut self, found: bool) {
+        self.driver_step += 1;
+        if found { self.drivers_found += 1; }
+    }
 
     pub(crate) fn updates_checked(&mut self, state: u8) {
         self.update_result = state;
     }
 
     pub(crate) fn key(&mut self, scan: u8, shift: bool) -> Action {
-        if self.page == PAGE_HI { return Action::None; }
+        if self.page == PAGE_HI || self.page == PAGE_DEVICES { return Action::None; }
         match scan {
             0x1c => return self.advance(),
             0x48 if self.page == PAGE_REGION => { self.region = self.region.saturating_sub(1); return Action::Redraw; }
@@ -210,7 +226,7 @@ impl Oobe {
     }
 
     pub(crate) fn click(&mut self, info: &BootInfo, x: usize, y: usize) -> Action {
-        if self.page == PAGE_HI { return Action::None; }
+        if self.page == PAGE_HI || self.page == PAGE_DEVICES { return Action::None; }
         let (bx, by, bw, bh) = primary_button(info);
         if x >= bx && x < bx + bw && y >= by && y < by + bh { return self.advance(); }
         if self.page == PAGE_REGION {
@@ -225,6 +241,19 @@ impl Oobe {
 
     /// Drives the "Hi" screens; Finish when they are done.
     pub(crate) fn tick(&mut self, now: u64) -> Action {
+        if self.page == PAGE_DEVICES {
+            // Install one driver per step; after the last, move on to region.
+            if now.wrapping_sub(self.step_started) >= DRIVER_DWELL {
+                self.step_started = now;
+                if self.driver_step < drivers::INSTALLABLE.len() {
+                    return Action::InstallDriver(self.driver_step);
+                }
+                self.page = PAGE_REGION;
+                return Action::DevicesReady;
+            }
+            if now.wrapping_sub(self.last_frame) >= 4 { self.last_frame = now; return Action::Redraw; }
+            return Action::None;
+        }
         if self.page != PAGE_HI { return Action::None; }
         if now.wrapping_sub(self.hi_started) >= 700 { return Action::Finish; }
         if now.wrapping_sub(self.last_frame) >= 4 { self.last_frame = now; return Action::Redraw; }
@@ -353,6 +382,7 @@ fn illustration(info: &BootInfo, page: u8) {
 
 pub(crate) fn render(info: &BootInfo, oobe: &Oobe) {
     if oobe.page == PAGE_HI { return render_hi(info, oobe); }
+    if oobe.page == PAGE_DEVICES { return render_devices(info, oobe); }
     paint_wallpaper_region(info, 0, 0, info.width, info.height);
     let (x, y, w, h) = card_rect(info);
     for (grow, alpha) in [(20usize, 12u8), (12, 18), (5, 26)] {
@@ -414,14 +444,6 @@ pub(crate) fn render(info: &BootInfo, oobe: &Oobe) {
 /// shifting colour, with a ring of dots turning underneath.
 fn render_hi(info: &BootInfo, oobe: &Oobe) {
     let now = TICKS.load(Ordering::Relaxed).wrapping_sub(oobe.hi_started);
-    // Background drifts between deep indigo, violet and blue.
-    let palette: [[u32; 3]; 3] = [[38, 30, 120], [92, 36, 140], [20, 70, 160]];
-    let phase = (now % 600) as u32;
-    let (a, b) = (palette[(phase / 200) as usize], palette[((phase / 200 + 1) % 3) as usize]);
-    let t = (phase % 200) * 255 / 200;
-    let bg = [((a[0] * (255 - t) + b[0] * t) / 255) as u8, ((a[1] * (255 - t) + b[1] * t) / 255) as u8,
-              ((a[2] * (255 - t) + b[2] * t) / 255) as u8];
-    fill_rect(info, 0, 0, info.width, info.height, bg);
     let mut greeting = [0u8; 32];
     let message: &str = if now < 230 {
         let name = &oobe.user[..oobe.user_len];
@@ -434,14 +456,56 @@ fn render_hi(info: &BootInfo, oobe: &Oobe) {
     } else {
         "Let's start"
     };
+    full_screen(info, now, message, "Don't turn off your PC", "");
+}
+
+/// "Getting devices ready": the percentage and the driver being installed.
+fn render_devices(info: &BootInfo, oobe: &Oobe) {
+    let now = TICKS.load(Ordering::Relaxed).wrapping_sub(oobe.hi_started);
+    let total = drivers::INSTALLABLE.len();
+    let percent = oobe.driver_step * 100 / total;
+    let mut line = [0u8; 8];
+    let mut n = 0;
+    if percent >= 100 { line[..3].copy_from_slice(b"100"); n = 3; }
+    else {
+        if percent >= 10 { line[n] = b'0' + (percent / 10) as u8; n += 1; }
+        line[n] = b'0' + (percent % 10) as u8; n += 1;
+    }
+    line[n] = b'%'; n += 1;
+    let percent_text = core::str::from_utf8(&line[..n]).unwrap_or("");
+    let mut current = [0u8; 64];
+    let detail: &str = if oobe.driver_step < total {
+        let name = drivers::INSTALLABLE[oobe.driver_step].1.as_bytes();
+        current[..11].copy_from_slice(b"Installing ");
+        current[11..11 + name.len()].copy_from_slice(name);
+        core::str::from_utf8(&current[..11 + name.len()]).unwrap_or("")
+    } else {
+        "Your devices are ready"
+    };
+    full_screen(info, now, "Getting devices ready", percent_text, detail);
+}
+
+/// A full-screen moment over a slowly shifting colour, with a ring of dots
+/// turning underneath.
+fn full_screen(info: &BootInfo, now: u64, message: &str, sub: &str, detail: &str) {
+    // Background drifts between deep indigo, violet and blue.
+    let palette: [[u32; 3]; 3] = [[38, 30, 120], [92, 36, 140], [20, 70, 160]];
+    let phase = (now % 600) as u32;
+    let (a, b) = (palette[(phase / 200) as usize], palette[((phase / 200 + 1) % 3) as usize]);
+    let t = (phase % 200) * 255 / 200;
+    let bg = [((a[0] * (255 - t) + b[0] * t) / 255) as u8, ((a[1] * (255 - t) + b[1] * t) / 255) as u8,
+              ((a[2] * (255 - t) + b[2] * t) / 255) as u8];
+    fill_rect(info, 0, 0, info.width, info.height, bg);
     let cy = info.height / 2 - 40;
     draw_text(info, (info.width - text_width(message, 2)) / 2, cy, message, 2, [255, 255, 255]);
-    let sub = "Don't turn off your PC";
     draw_text(info, (info.width - text_width(sub, 1)) / 2, cy + 48, sub, 1, [200, 206, 236]);
+    if !detail.is_empty() {
+        draw_text(info, (info.width - text_width(detail, 1)) / 2, cy + 74, detail, 1, [170, 178, 220]);
+    }
     // Spinner: five dots easing round a ring (fixed-point, no floats).
     const RING: [(i32, i32); 32] = [(0, 30), (6, 29), (11, 28), (17, 25), (21, 21), (25, 17), (28, 11), (29, 6), (30, 0), (29, -6), (28, -11), (25, -17), (21, -21), (17, -25), (11, -28), (6, -29), (0, -30), (-6, -29), (-11, -28), (-17, -25), (-21, -21), (-25, -17), (-28, -11), (-29, -6), (-30, 0), (-29, 6), (-28, 11), (-25, 17), (-21, 21), (-17, 25), (-11, 28), (-6, 29)];
     let sx = info.width / 2;
-    let sy = cy + 130;
+    let sy = cy + 160;
     // Position on the ring over one turn, slow at the bottom and fast over the top.
     const EASE: [u8; 64] = [0,0,0,0,1,1,1,1,1,2,2,2,2,3,3,4,4,5,5,6,6,7,8,9,9,10,11,12,13,13,14,15,16,17,18,19,19,20,21,22,23,23,24,25,26,26,27,27,28,28,29,29,30,30,30,30,31,31,31,31,31,0,0,0];
     for dot in 0..5u64 {

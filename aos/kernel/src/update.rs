@@ -16,34 +16,49 @@ pub(crate) const TESTING: u8 = 8;
 pub(crate) const TEST_PASSED: u8 = 9;
 pub(crate) const TEST_FAILED: u8 = 10;
 
-/// Scratch file the update test writes, reads back and removes.
-const TEST_FILE: &[u8; 11] = b"UPDTEST TMP";
+pub(crate) const TEST_RESTART: u8 = 11;
+
+/// The test update: the loader boots it once, then AOS removes it.
+/// A real update (KERNEL.ELF) is never touched by the test.
+pub(crate) const TEST_KERNEL: &[u8; 11] = b"TESTKERNELF";
 
 const MAX_FILES: usize = 8;
 const CHUNK: usize = 32768;
 
+/// AOS ships as previews only: the version is a preview build number,
+/// "preview-NNNN". Bump it here before publishing a new preview to updates/.
 #[used]
-static AOS_VERSION_MARKER: &str = concat!("AOS-KERNEL-VERSION:", env!("CARGO_PKG_VERSION"), "\0");
+static AOS_VERSION_MARKER: &str = "AOS-KERNEL-VERSION:preview-0001\0";
 
-/// The running kernel's version, read from the marker the loader also checks.
+/// The running kernel's version ("preview-0001"), read from the marker the
+/// loader also checks.
 pub(crate) fn kernel_version() -> &'static str {
     let marker = unsafe { core::ptr::read_volatile(&AOS_VERSION_MARKER) };
     let version = marker.get(19..).unwrap_or("?");
     version.split('\0').next().unwrap_or("?")
 }
 
-fn parse_version(text: &[u8]) -> Option<(u32, u32, u32)> {
-    let mut parts = [0u32; 3];
-    let mut index = 0;
-    let mut digits = 0;
-    for &byte in text {
-        match byte {
-            b'0'..=b'9' => { parts[index] = parts[index] * 10 + (byte - b'0') as u32; digits += 1; }
-            b'.' if index < 2 && digits > 0 => { index += 1; digits = 0; }
-            _ => return None,
-        }
-    }
-    (index == 2 && digits > 0).then_some((parts[0], parts[1], parts[2]))
+/// The preview build number in "preview-NNNN".
+fn parse_version(text: &[u8]) -> Option<u32> {
+    let digits = text.strip_prefix(b"preview-")?;
+    if digits.is_empty() || digits.len() > 6 || !digits.iter().all(u8::is_ascii_digit) { return None; }
+    Some(digits.iter().fold(0u32, |n, d| n * 10 + (d - b'0') as u32))
+}
+
+/// "Preview build 12" for a "preview-0012" version.
+pub(crate) fn label<'a>(version: &[u8], out: &'a mut [u8; 32]) -> &'a str {
+    let Some(mut build) = parse_version(version) else { return "Preview" };
+    out[..14].copy_from_slice(b"Preview build ");
+    let mut digits = [0u8; 10];
+    let mut len = 0;
+    loop { digits[len] = b'0' + (build % 10) as u8; len += 1; build /= 10; if build == 0 { break; } }
+    for i in 0..len { out[14 + i] = digits[len - 1 - i]; }
+    core::str::from_utf8(&out[..14 + len]).unwrap_or("Preview")
+}
+
+/// The running preview's label, e.g. "Preview build 1".
+pub(crate) fn running_label(out: &mut [u8; 32]) -> &str {
+    label(kernel_version().as_bytes(), out)
 }
 
 pub(crate) struct Update {
@@ -54,7 +69,6 @@ pub(crate) struct Update {
     sizes: [u32; MAX_FILES],
     count: usize,
     pub(crate) percent: u32,
-    test_bytes: u64,
     test_step: &'static str,
     buffer: usize,
     buffer_size: usize,
@@ -63,7 +77,7 @@ pub(crate) struct Update {
 impl Update {
     pub(crate) fn new(buffer: usize, buffer_size: usize) -> Self {
         Update { state: IDLE, latest: [0; 16], latest_len: 0, names: [[b' '; 11]; MAX_FILES],
-                 sizes: [0; MAX_FILES], count: 0, percent: 0, test_bytes: 0,
+                 sizes: [0; MAX_FILES], count: 0, percent: 0,
                  test_step: "", buffer, buffer_size }
     }
 
@@ -148,15 +162,13 @@ impl Update {
         Some(size)
     }
 
-    /// Exercises the whole update path against the published release without
-    /// installing anything: fetch the manifest, download and verify every
-    /// file, write a scratch copy to the data volume, read it back, compare,
-    /// and delete it. The running version is left as it is.
+    /// Test update: installs the published kernel as a one-off test update
+    /// (TESTKERN.ELF, next to any real update), so the next restart boots it
+    /// through the loader. `finish_test` then removes it again.
     pub(crate) fn test(&mut self, disk: Option<RootInfo>, progress: &mut dyn FnMut(&Update)) {
         serial_write(b"AOS Update test started\r\n");
         self.state = TESTING;
         self.percent = 0;
-        self.test_bytes = 0;
         let fail = |update: &mut Update, step: &'static str| {
             update.state = TEST_FAILED;
             update.test_step = step;
@@ -164,42 +176,47 @@ impl Update {
             serial_write(step.as_bytes());
             serial_write(b"\r\n");
         };
+        if USE_RAM_DISK.load(Ordering::Relaxed) {
+            return fail(self, "Install AOS first: the live session forgets files on restart.");
+        }
         self.test_step = "Contacting GitHub";
         progress(self);
-        if self.fetch_manifest().is_none() || self.count == 0 {
-            return fail(self, "couldn't read the release manifest");
+        if self.fetch_manifest().is_none() {
+            return fail(self, "Couldn't read the release manifest.");
         }
-        let Some(root) = disk else { return fail(self, "no data volume") };
-        if self.buffer == 0 { return fail(self, "no download buffer") };
-        let total: u64 = self.sizes[..self.count].iter().map(|&s| s as u64).sum::<u64>().max(1);
+        let Some(kernel) = (0..self.count).find(|&f| &self.names[f] == b"KERNEL  ELF") else {
+            return fail(self, "The release has no kernel to test.");
+        };
+        let Some(root) = disk else { return fail(self, "No data volume.") };
+        if self.buffer == 0 { return fail(self, "No download buffer.") };
+        self.test_step = "Downloading the test update";
+        let total = (self.sizes[kernel] as u64).max(1);
         let mut done = 0u64;
-        let half = self.buffer_size / 2;
-        for file in 0..self.count {
-            self.test_step = "Downloading";
-            if (self.sizes[file] as usize) > half {
-                return fail(self, "file too large to verify");
-            }
-            let Some(size) = self.download(file, &mut done, total, progress) else {
-                return fail(self, "download failed");
-            };
-            self.test_step = "Writing and verifying";
-            progress(self);
-            let buffer = unsafe { core::slice::from_raw_parts_mut(self.buffer as *mut u8, self.buffer_size) };
-            let (data, check) = buffer.split_at_mut(half);
-            if !save_file(root, TEST_FILE, &data[..size]) {
-                return fail(self, "couldn't write the data volume");
-            }
-            let root = read_root_info().unwrap_or(root);
-            let read = find_file(root, TEST_FILE).map(|entry| read_file(root, entry, &mut check[..size]));
-            let matches = read == Some(size) && check[..size] == data[..size];
-            let removed = delete_file(read_root_info().unwrap_or(root), TEST_FILE);
-            if !matches { return fail(self, "read-back didn't match"); }
-            if !removed { return fail(self, "couldn't remove the test file"); }
-            self.test_bytes += size as u64;
+        let Some(size) = self.download(kernel, &mut done, total, progress) else {
+            return fail(self, "The download failed.");
+        };
+        self.test_step = "Installing the test update";
+        progress(self);
+        let data = unsafe { core::slice::from_raw_parts(self.buffer as *const u8, size) };
+        if !save_file(root, TEST_KERNEL, data) {
+            return fail(self, "Couldn't write the data volume.");
         }
-        self.state = TEST_PASSED;
-        self.percent = 100;
-        serial_write(b"AOS Update test passed\r\n");
+        self.state = TEST_RESTART;
+        serial_write(b"AOS Update test ready to restart\r\n");
+    }
+
+    /// Runs on the boot after a test update: the loader booted the test
+    /// kernel, so remove it and report the result.
+    pub(crate) fn finish_test(&mut self, disk: Option<RootInfo>) {
+        let removed = disk.is_some_and(|root| delete_file(root, TEST_KERNEL));
+        if removed {
+            self.state = TEST_PASSED;
+            serial_write(b"AOS Update test passed: booted the test update and removed it\r\n");
+        } else {
+            self.state = TEST_FAILED;
+            self.test_step = "Booted the test update but couldn't remove it.";
+            serial_write(b"AOS Update test failed: couldn't remove the test update\r\n");
+        }
     }
 
     /// Downloads every file in the release and writes it to the data volume.
@@ -287,8 +304,9 @@ pub(crate) fn render(info: &BootInfo, update: &Update, kernel_source: u32) {
                     "The update service isn't reachable. Start AOS with run.py."),
         FAILED => ([178, 40, 40], "Update failed", "Nothing was changed. Try again later."),
         CHECKING => ([0, 103, 192], "Checking for updates...", "Contacting GitHub"),
-        TESTING => ([0, 103, 192], "Testing the update path...", update.test_step),
-        TEST_PASSED => ([16, 124, 16], "Update test passed", "Downloaded, written, read back and removed:"),
+        TESTING => ([0, 103, 192], "Running a test update...", update.test_step),
+        TEST_RESTART => ([196, 120, 0], "Test update installed", "Restart to boot it. AOS removes it again afterwards."),
+        TEST_PASSED => ([16, 124, 16], "Update test passed", "AOS installed a test update, booted it and removed it."),
         TEST_FAILED => ([178, 40, 40], "Update test failed", update.test_step),
         _ => ([0, 103, 192], "AOS Update", "Get the latest AOS straight from GitHub."),
     };
@@ -311,28 +329,21 @@ pub(crate) fn render(info: &BootInfo, update: &Update, kernel_source: u32) {
     draw_text(info, x + 104, y + 82, headline, 2, [28, 40, 66]);
     draw_text(info, x + 104, y + 116, detail, 1, [89, 104, 132]);
     if update.state == TEST_PASSED {
-        let mut text = [0u8; 24];
-        let kb = (update.test_bytes + 1023) / 1024;
-        let mut digits = [0u8; 20];
-        let (mut n, mut len) = (kb, 0);
-        loop { digits[len] = b'0' + (n % 10) as u8; len += 1; n /= 10; if n == 0 { break; } }
-        for i in 0..len { text[i] = digits[len - 1 - i]; }
-        text[len..len + 3].copy_from_slice(b" KB");
-        let shown = core::str::from_utf8(&text[..len + 3]).unwrap_or("");
-        let gap = text_width(" ", 1);
-        draw_text(info, x + 104 + text_width(detail, 1) + gap, y + 116, shown, 1, [28, 40, 66]);
-        draw_text(info, x + 104, y + 140, "Nothing was installed and the version is unchanged.", 1, [89, 104, 132]);
+        draw_text(info, x + 104, y + 140, "Your next restart runs your normal AOS. Nothing else changed.",
+                  1, [89, 104, 132]);
     }
     if update.state == AVAILABLE || update.state == RESTART {
         let gap = text_width(" ", 1);
+        let mut name = [0u8; 32];
+        let name = label(update.latest().as_bytes(), &mut name);
         draw_text(info, x + 104 + text_width(detail, 1) + gap, y + 116, "AOS", 1, [28, 40, 66]);
         draw_text(info, x + 104 + text_width(detail, 1) + gap + text_width("AOS ", 1), y + 116,
-                  update.latest(), 1, [28, 40, 66]);
+                  name, 1, [28, 40, 66]);
     }
     let (bx, by, bw, bh) = button_rect(info);
     let label = match update.state {
         AVAILABLE => "Download & install",
-        RESTART => "Restart now",
+        RESTART | TEST_RESTART => "Restart now",
         OFFLINE | FAILED => "Try again",
         DOWNLOADING | CHECKING | TESTING => "",
         _ => "Check for updates",
@@ -341,7 +352,7 @@ pub(crate) fn render(info: &BootInfo, update: &Update, kernel_source: u32) {
         rounded_rect(info, bx, by, bw, bh, 8, [0, 103, 192], 255);
         draw_text(info, bx + (bw - text_width(label, 1)) / 2, by + 11, label, 1, [255, 255, 255]);
     }
-    if idle(update) {
+    if idle(update) && update.state != TEST_RESTART {
         let (tx, ty, tw, th) = test_button_rect(info);
         rounded_rect(info, tx, ty, tw, th, 8, [0, 103, 192], 255);
         rounded_rect(info, tx + 1, ty + 1, tw - 2, th - 2, 7, [255, 255, 255], 255);
@@ -357,9 +368,14 @@ pub(crate) fn render(info: &BootInfo, update: &Update, kernel_source: u32) {
     // Details card.
     let cy = y + 186;
     rounded_rect(info, x + 32, cy, width - 64, 150, 12, [255, 255, 255], 255);
+    let mut current = [0u8; 32];
     let rows: [(&str, &str); 4] = [
-        ("Current version", kernel_version()),
-        ("Running kernel", if kernel_source == 1 { "Installed by AOS Update" } else { "Built into the boot loader" }),
+        ("Current version", running_label(&mut current)),
+        ("Running kernel", match kernel_source {
+            1 => "Installed by AOS Update",
+            2 => "Test update (removed again)",
+            _ => "Built into the boot loader",
+        }),
         ("Update source", "github.com/TerminalDev-1/AOS"),
         ("Storage", if USE_RAM_DISK.load(Ordering::Relaxed) { "Live session: install AOS to keep updates" }
                     else { "AOS data volume" }),

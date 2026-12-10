@@ -45,32 +45,53 @@ writing the partition table last. Boot the result on its own with
 ## First-boot OOBE
 
 Setup marks the installed disk (`AOSOOBE1` in the MBR boot-code area, which
-UEFI does not use). On its first boot AOS runs a full-screen out-of-box
-experience: country or region (Up/Down, Enter), device name (default
+UEFI does not use). On its first boot AOS starts with its basic drivers only
+and runs a full-screen out-of-box experience. It begins with "Getting devices
+ready", which installs the other drivers, then asks for the country or region
+(Up/Down, Enter), device name (default
 `AOS-PC`), the user's name (required), an update check through the bridge,
 then "Hi, <name>" and "We're getting things ready for you". The answers are
 saved to `SETTINGS.CFG` on the data volume and the marker is cleared. The name
 appears in the Start menu, the terminal prompt becomes `name@device`
 (`whoami`, `neofetch`), and System shows the device name and region.
 
+## Drivers
+
+The kernel always carries its basic drivers: the GOP display, PS/2 keyboard,
+PIT timer, ATA disk and FAT12. The others are installed on first setup only:
+PS/2 mouse, QEMU absolute pointer, CMOS real-time clock and the AOS bridge
+(COM2, used by Store and Update). During "Getting devices ready" AOS probes
+for each device, starts its driver if the device is there (a missing device is
+skipped and logged), and records the installed drivers in `DRIVERS.CFG`.
+Later boots start only the drivers listed there. Until the mouse driver is
+installed there is no pointer, and without the clock driver the taskbar shows
+no time. The live ISO, like any image without `DRIVERS.CFG`, carries every
+driver, as an installer environment.
+
 ## AOS Update
 
-Start → **Update** checks for a newer AOS. AOS has no network stack, so the
+Start → **Update** checks for a newer preview build. AOS has no releases:
+the version is a preview build number, `preview-NNNN` internally and
+"Preview build N" on screen. AOS has no network stack, so the
 host bridge (`aos/store.py`) fetches `updates/manifest.json` and the files
 it lists from `TerminalDev-1/AOS` on GitHub, verifies their SHA-256, and
 streams them over COM2. AOS writes them to the data volume; after a restart
-the loader boots `KERNEL.ELF` from that volume when its version is newer than
-the kernel built into the loader. To publish a release, bump `version` in
-`aos/kernel/Cargo.toml`, run `python aos/build.py` and
-`python aos/publish_update.py`, then commit and push `updates/`. Set
+the loader boots `KERNEL.ELF` from that volume when its preview build is newer
+than the kernel built into the loader. To publish a new preview, bump the
+build number in `AOS_VERSION_MARKER` (`aos/kernel/src/update.rs`), run
+`python aos/build.py` and `python aos/publish_update.py`, then commit and push
+`updates/`. Set
 `AOS_UPDATE_SOURCE` to a folder or URL to test against another feed. Updates
 installed in a live session are lost on restart; install AOS to keep them.
 
-**Test update** (or T in the Update window) checks the whole path without
-changing the system: it fetches the manifest, downloads every file through
-the bridge (which verifies the SHA-256), writes a scratch copy to the data
-volume, reads it back, compares it byte for byte and deletes it. The version
-stays as it is.
+**Test update** (or T in the Update window) runs a real update without
+changing the version. It downloads the published kernel through the bridge
+(which verifies the SHA-256) and installs it as a one-off test update,
+`TESTKERN.ELF`, next to any real update. On the next restart the loader boots
+the test update whatever its build number, and AOS removes it as soon as it
+is running, then opens Update with the result. The restart after that runs the
+normal AOS again. A real `KERNEL.ELF` is never touched. The test needs an
+installed AOS, because the live session forgets files on restart.
 
 ## Display resolution
 

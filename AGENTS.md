@@ -9,7 +9,8 @@ boot services and starts the freestanding Rust kernel. The kernel draws its
 desktop to the UEFI graphics framebuffer, handles timer, keyboard and mouse
 input, and offers Files, Notes, Write, Terminal, Programs, Store, Update and
 (in the live ISO) the full-screen AOS Setup installer, followed on the first
-boot of an installed disk by a full-screen OOBE (region, device name, user). The loader shows a neon
+boot of an installed disk by a full-screen OOBE that installs the drivers
+beyond the basic set and asks for region, device name and user. The loader shows a neon
 rainbow boot logo with a spinner and boots a newer `KERNEL.ELF` installed by
 AOS Update from the data volume; updates come from `updates/` in this
 repository through the host bridge in `aos/store.py`. Versioned
@@ -28,10 +29,12 @@ with EDK2, not on real hardware.
    boots an installed disk in QEMU; the second boots the ISO without a writable
    disk and checks the live RAM volume, taskbar, Start menu, window controls,
    cursor and neon boot logo; the third installs AOS onto a blank disk with
-   AOS Setup, walks the first-boot OOBE and checks the saved profile; the
-   fourth runs Test update and delivers a newer kernel with AOS Update.
-   To ship an update, bump the kernel version, build, run
-   `python aos/publish_update.py` and commit `updates/`.
+   AOS Setup, walks the first-boot OOBE (driver install, profile) and checks
+   what it saved; the fourth runs Test update (install, reboot into it,
+   removal) and delivers a newer kernel with AOS Update. AOS ships preview
+   builds only, no releases: to publish one, bump the preview build number in
+   `aos/kernel/src/update.rs`, build, run `python aos/publish_update.py` and
+   commit `updates/`.
 3. Use `python aos/run.py` to boot the ISO interactively (the COM2 bridge for
    Store and Update always runs). Add `--installed` for persistent disk data,
    `--with-disk` to give AOS Setup a blank disk, or `--boot-disk` to boot the

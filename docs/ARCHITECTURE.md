@@ -13,16 +13,19 @@ point, interrupts, input, compositor and shell; `gfx.rs` draws text and
 shapes; `storage.rs` contains ATA PIO and FAT12; `io.rs` wraps port I/O,
 the PS/2 controller and the serial port; `user.rs` runs ring-3 AIS64 code;
 `setup.rs` is the AOS Setup installer, `oobe.rs` the first-boot OOBE and
-user profile, and `update.rs` is AOS Update.
+user profile, `drivers.rs` the registry of drivers installed on first setup,
+and `update.rs` is AOS Update.
 
 Before anything else the loader reads the optional `fw_cfg` file
 `opt/aos/resolution` and switches GOP to that mode when the firmware offers
 it. The loader plays the boot animation through GOP blits: a box-blurred copy of
 the logo mask gives the neon glow, a diagonal rainbow band gives the two
 glisten sweeps, and a five-dot spinner eases round a ring underneath. It then
-looks for `\KERNEL.ELF` on every FAT volume the firmware mounts and boots it
-instead of its built-in kernel when the version embedded in it
-(`AOS-KERNEL-VERSION:x.y.z`) is newer. Boot protocol version 3 also hands the
+looks on every FAT volume the firmware mounts for a test update,
+`\TESTKERN.ELF`, which it boots once whatever its build (the kernel deletes it
+after booting), and otherwise for `\KERNEL.ELF`, which it boots instead of its
+built-in kernel when the preview build embedded in it
+(`AOS-KERNEL-VERSION:preview-NNNN`) is newer. Boot protocol version 3 also hands the
 kernel the loader's own `BOOTX64.EFI` file and a pristine copy of the FAT12
 seed, which AOS Setup writes to the target disk.
 

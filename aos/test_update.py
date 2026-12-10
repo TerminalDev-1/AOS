@@ -1,5 +1,7 @@
-"""AOS Update end to end: a newer kernel arrives over the COM2 bridge, is
-written to the data volume, and the loader boots it after a restart."""
+"""AOS Update end to end. Test update installs the published kernel as a
+one-off test update, the loader boots it after a restart and AOS removes it
+again; then a newer preview arrives over the COM2 bridge, is written to the
+data volume, and the loader boots it after a restart."""
 
 import os
 import shutil
@@ -15,7 +17,7 @@ from publish_update import publish
 from store import UpdateFeed, serve as serve_bridge
 from qemu import Machine, free_port
 
-NEW_VERSION = b"9.9.9"
+NEW_VERSION = b"preview-9999"
 
 
 def main():
@@ -66,11 +68,35 @@ def main():
         m.key("ret")
         wait_log(b"AOS Start launched: Update")
         m.screenshot(str(OUT / "update-idle-preview.png"))
-        m.key("t")                          # Test update: full path, nothing installed.
-        wait_log(b"AOS Update test passed", timeout=120)
+        # Test update: install, reboot into it, and AOS pulls it back out.
+        m.key("t")
+        wait_log(b"AOS Update test ready to restart", timeout=120)
         time.sleep(.3)
+        m.screenshot(str(OUT / "update-test-restart-preview.png"))
+        assert b"AOS Update installed" not in serial.read_bytes(), "the test touched the real update"
+        m.key("ret")
+        wait_log(b"Framebuffer painted by kernel", 2, timeout=60)
+        assert b"AOS kernel version " + NEW_VERSION + b" (test update)" in serial.read_bytes(), \
+            "loader did not boot the test update"
+        wait_log(b"AOS Update test passed: booted the test update and removed it")
+        time.sleep(1)
         m.screenshot(str(OUT / "update-test-preview.png"))
-        assert b"AOS Update installed" not in serial.read_bytes(), "the test installed something"
+        # The next restart is back on the built-in preview.
+        m.key("meta_l")
+        wait_log(b"AOS Start menu opened", 2)
+        m.type("terminal")
+        m.key("ret")
+        wait_log(b"AOS Start launched: Terminal")
+        m.type("reboot")
+        m.key("ret")
+        wait_log(b"Framebuffer painted by kernel", 3, timeout=60)
+        assert serial.read_bytes().count(b"AOS kernel version " + old + b" (built into loader)") == 2, \
+            "the test update was not removed"
+        m.key("meta_l")
+        wait_log(b"AOS Start menu opened", 3)
+        m.type("update")
+        m.key("ret")
+        wait_log(b"AOS Start launched: Update", 2)
         m.key("ret")
         wait_log(b"AOS Update available: " + NEW_VERSION)
         m.screenshot(str(OUT / "update-available-preview.png"))
@@ -80,22 +106,22 @@ def main():
         m.screenshot(str(OUT / "update-restart-preview.png"))
         m.key("ret")
         wait_log(b"AOS restart requested")
-        wait_log(b"Framebuffer painted by kernel", 2, timeout=60)
+        wait_log(b"Framebuffer painted by kernel", 4, timeout=60)
         assert b"AOS kernel version " + NEW_VERSION + b" (installed by AOS Update)" \
             in serial.read_bytes(), "loader did not boot the updated kernel"
         # The same release is now current.
         m.key("meta_l")
-        wait_log(b"AOS Start menu opened", 2)
+        wait_log(b"AOS Start menu opened", 4)
         m.type("update")
         m.key("ret")
-        wait_log(b"AOS Start launched: Update", 2)
+        wait_log(b"AOS Start launched: Update", 3)
         m.key("ret")
         wait_log(b"AOS Update up to date: " + NEW_VERSION)
         time.sleep(.3)
         m.screenshot(str(OUT / "update-current-preview.png"))
     shutil.rmtree(feed_dir, ignore_errors=True)
-    print(f"[PASS] AOS Update: {old.decode()} -> {NEW_VERSION.decode()} over the bridge, "
-          "written to FAT12 and booted by the loader")
+    print(f"[PASS] AOS Update: test update booted and removed; {old.decode()} -> "
+          f"{NEW_VERSION.decode()} over the bridge, written to FAT12 and booted by the loader")
 
 
 if __name__ == "__main__":

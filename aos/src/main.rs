@@ -294,39 +294,45 @@ fn requested_resolution() -> Option<(usize, usize)> {
 const VERSION_TAG: &[u8] = b"AOS-KERNEL-VERSION:";
 
 /// The kernel's version as (major, minor, patch), read from the marker it embeds.
-fn kernel_version(elf: &[u8]) -> Option<(u32, u32, u32)> {
+fn kernel_version(elf: &[u8]) -> Option<u32> {
     let at = elf.windows(VERSION_TAG.len()).position(|w| w == VERSION_TAG)? + VERSION_TAG.len();
-    let mut parts = [0u32; 3];
-    let mut index = 0;
-    let mut digits = 0;
-    for &byte in elf.get(at..at + 16)? {
-        match byte {
-            b'0'..=b'9' => { parts[index] = parts[index] * 10 + (byte - b'0') as u32; digits += 1; }
-            b'.' if index < 2 && digits > 0 => { index += 1; digits = 0; }
-            _ => break,
-        }
-    }
-    (index == 2 && digits > 0).then_some((parts[0], parts[1], parts[2]))
+    let digits = elf.get(at..)?.strip_prefix(b"preview-")?;
+    let end = digits.iter().position(|b| !b.is_ascii_digit())?;
+    if end == 0 || end > 6 { return None; }
+    Some(digits[..end].iter().fold(0u32, |n, d| n * 10 + (d - b'0') as u32))
 }
 
-/// An updated kernel written by AOS Update: a valid KERNEL.ELF in the root of
-/// a FAT volume, used only when its version is newer than the built-in one.
-fn updated_kernel() -> Option<alloc::vec::Vec<u8>> {
+/// Where the kernel being booted came from (BootInfo::kernel_source).
+const SOURCE_UPDATE: u32 = 1;
+const SOURCE_TEST: u32 = 2;
+
+/// A kernel written by AOS Update to the root of a FAT volume. A test
+/// update (TESTKERN.ELF) wins and is booted whatever its version; AOS removes
+/// it after this boot. Otherwise KERNEL.ELF is used when it is a newer
+/// preview build than the one built into the loader.
+fn updated_kernel() -> Option<(alloc::vec::Vec<u8>, u32)> {
     use uefi::proto::media::fs::SimpleFileSystem;
     let builtin = kernel_version(KERNEL)?;
+    let mut newer = None;
     for handle in boot::find_handles::<SimpleFileSystem>().ok()? {
         let Ok(proto) = boot::open_protocol_exclusive::<SimpleFileSystem>(handle) else { continue };
         let mut fs = uefi::fs::FileSystem::new(proto);
+        if let Ok(test) = fs.read(uefi::fs::Path::new(uefi::cstr16!("\\TESTKERN.ELF"))) {
+            if test.get(0..4) == Some(&b"\x7fELF"[..]) && kernel_version(&test).is_some() {
+                uefi::println!("AOS: booting the test update");
+                return Some((test, SOURCE_TEST));
+            }
+        }
         let Ok(candidate) = fs.read(uefi::fs::Path::new(uefi::cstr16!("\\KERNEL.ELF"))) else { continue };
         if candidate.get(0..4) != Some(&b"\x7fELF"[..]) { continue; }
         if let Some(version) = kernel_version(&candidate) {
-            if version > builtin {
-                uefi::println!("AOS: using updated kernel {}.{}.{}", version.0, version.1, version.2);
-                return Some(candidate);
+            if version > builtin && newer.is_none() {
+                uefi::println!("AOS: using updated kernel, preview build {}", version);
+                newer = Some((candidate, SOURCE_UPDATE));
             }
         }
     }
-    None
+    newer
 }
 
 /// This loader's own BOOTX64.EFI, which AOS Setup copies to the target disk.
@@ -420,9 +426,9 @@ fn main() -> Status {
     let (width, height) = mode.resolution();
     render_boot_logo(&mut graphics, width, height);
     let updated = updated_kernel();
-    let kernel_source = if updated.is_some() { 1 } else { 0 };
+    let kernel_source = updated.as_ref().map_or(0, |(_, source)| *source);
     let image = own_image();
-    let entry = match load_kernel(updated.as_deref().unwrap_or(KERNEL))
+    let entry = match load_kernel(updated.as_ref().map_or(KERNEL, |(elf, _)| elf.as_slice()))
         .or_else(|_| load_kernel(KERNEL)) {
         Ok(entry) => entry,
         Err(status) => {
