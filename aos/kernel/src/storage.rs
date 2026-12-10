@@ -414,6 +414,33 @@ pub(crate) fn save_file(root: RootInfo, name: &[u8; 11], content: &[u8]) -> bool
     false
 }
 
+/// Removes a root-directory file and frees its clusters.
+pub(crate) fn delete_file(root: RootInfo, name: &[u8; 11]) -> bool {
+    let Some(file) = find_file(root, name) else { return false };
+    for sector in 0..root.sectors {
+        let lba = root.lba + sector;
+        let mut directory = [0u8; 512];
+        if !ata_read_sector(lba, &mut directory) { return false; }
+        for slot in 0..16 {
+            let at = slot * 32;
+            if &directory[at..at + 11] == name {
+                directory[at] = 0xe5;
+                if !ata_write_sector(lba, &directory) { return false; }
+                let clusters = (root.volume_end_lba - root.data_lba) / root.sectors_per_cluster.max(1);
+                let mut current = file.first_cluster;
+                for _ in 0..clusters {
+                    if !(2..0xff8).contains(&current) { break; }
+                    let next = fat12_next(root, current).unwrap_or(0x0fff);
+                    if !fat12_set(root, current, 0) { return false; }
+                    current = next;
+                }
+                return true;
+            }
+        }
+    }
+    false
+}
+
 /// Sector count of the primary-master ATA disk (LBA28), straight from IDENTIFY.
 pub(crate) fn ata_identify_sectors() -> Option<u32> {
     outb(0x1f6, 0xa0);

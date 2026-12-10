@@ -13,10 +13,14 @@ AOS boots with a neon logo: a silver AOS wordmark glistens with two rainbow
 sweeps, then melts into a drifting neon rainbow while a ring of dots spins
 below it. **AOS Setup** (Start → Install AOS, in the live ISO) is a
 full-screen installer in the style of Windows Setup that partitions a blank
-disk and installs AOS onto it. **AOS Update** checks this repository for a
-newer release and installs it without rebuilding the ISO.
+disk and installs AOS onto it. The first boot of an installed disk runs the
+**OOBE**, a first-run setup that asks for your region, a device name and your
+name, checks for updates and greets you before the desktop. **AOS Update**
+checks this repository for a newer release and installs it without
+rebuilding the ISO; its **Test update** button runs the whole download and
+write path without installing anything.
 
-[Boot logo](docs/aos-boot.png) · [AOS Setup](docs/aos-setup.png) · [AOS Update](docs/aos-update.png)
+[Boot logo](docs/aos-boot.png) · [AOS Setup](docs/aos-setup.png) · [OOBE](docs/aos-oobe.png) · [AOS Update](docs/aos-update.png)
 
 ![AOS desktop](docs/aos-desktop.png)
 

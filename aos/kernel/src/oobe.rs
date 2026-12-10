@@ -1,0 +1,453 @@
+//! AOS OOBE: the first-boot setup experience after AOS Setup, in the style
+//! of the Windows out-of-box experience. It asks for the region, a device
+//! name and the user's name, checks for updates, plays the "Hi" screens and
+//! stores the answers in SETTINGS.CFG on the data volume.
+
+use super::*;
+
+/// Written by AOS Setup into the (unused under UEFI) MBR boot-code area;
+/// cleared when the OOBE finishes.
+pub(crate) const MARKER: &[u8; 8] = b"AOSOOBE1";
+pub(crate) const MARKER_AT: usize = 0x1a0;
+
+pub(crate) const REGIONS: [&str; 8] = [
+    "United Kingdom", "United States", "Canada", "Australia",
+    "Ireland", "India", "Pakistan", "Germany",
+];
+
+const PAGE_REGION: u8 = 0;
+const PAGE_DEVICE: u8 = 1;
+const PAGE_USER: u8 = 2;
+const PAGE_UPDATES: u8 = 3;
+const PAGE_HI: u8 = 4;
+
+// ---------------------------------------------------------------- profile
+
+pub(crate) struct Profile {
+    user: [u8; 20],
+    user_len: usize,
+    device: [u8; 15],
+    device_len: usize,
+    pub(crate) region: usize,
+    pub(crate) set: bool,
+}
+
+static mut PROFILE: Profile = Profile {
+    user: [0; 20], user_len: 0, device: [0; 15], device_len: 0, region: 0, set: false,
+};
+
+pub(crate) fn profile() -> &'static Profile {
+    unsafe { &*core::ptr::addr_of!(PROFILE) }
+}
+
+impl Profile {
+    pub(crate) fn user(&self) -> &str {
+        core::str::from_utf8(&self.user[..self.user_len]).unwrap_or("")
+    }
+    pub(crate) fn device(&self) -> &str {
+        core::str::from_utf8(&self.device[..self.device_len]).unwrap_or("")
+    }
+}
+
+/// "talmeez@aos-pc" style login name for the terminal; "user@aos" without a profile.
+pub(crate) fn login(out: &mut [u8; 40]) -> usize {
+    let p = profile();
+    if !p.set { out[..8].copy_from_slice(b"user@aos"); return 8; }
+    let mut n = 0;
+    for &b in p.user[..p.user_len].iter().filter(|b| b.is_ascii_alphanumeric()) {
+        if n < 20 { out[n] = b.to_ascii_lowercase(); n += 1; }
+    }
+    if n == 0 { out[..4].copy_from_slice(b"user"); n = 4; }
+    out[n] = b'@'; n += 1;
+    for &b in &p.device[..p.device_len] { out[n] = b.to_ascii_lowercase(); n += 1; }
+    n
+}
+
+/// Reads SETTINGS.CFG ("user=", "device=", "region=" lines) if present.
+pub(crate) fn load(disk: Option<RootInfo>) {
+    let Some(root) = disk else { return };
+    let Some(file) = find_file(root, b"SETTINGSCFG") else { return };
+    let mut text = [0u8; 256];
+    let length = read_file(root, file, &mut text);
+    let p = unsafe { &mut *core::ptr::addr_of_mut!(PROFILE) };
+    for line in text[..length].split(|&b| b == b'\n') {
+        if let Some(value) = line.strip_prefix(b"user=") {
+            p.user_len = value.len().min(20);
+            p.user[..p.user_len].copy_from_slice(&value[..p.user_len]);
+        } else if let Some(value) = line.strip_prefix(b"device=") {
+            p.device_len = value.len().min(15);
+            p.device[..p.device_len].copy_from_slice(&value[..p.device_len]);
+        } else if let Some(value) = line.strip_prefix(b"region=") {
+            if let Some(index) = REGIONS.iter().position(|r| r.as_bytes() == value) { p.region = index; }
+        }
+    }
+    p.set = p.user_len > 0;
+}
+
+fn save(root: RootInfo, oobe: &Oobe) -> bool {
+    let mut text = [0u8; 256];
+    let mut n = 0;
+    for part in [&b"user="[..], &oobe.user[..oobe.user_len], b"\ndevice=",
+                 &oobe.device[..oobe.device_len], b"\nregion=",
+                 REGIONS[oobe.region].as_bytes(), b"\n"] {
+        text[n..n + part.len()].copy_from_slice(part);
+        n += part.len();
+    }
+    save_text(root, b"SETTINGSCFG", &text[..n])
+}
+
+/// Whether AOS Setup left the first-boot marker on the installed disk.
+pub(crate) fn pending() -> bool {
+    if USE_RAM_DISK.load(Ordering::Relaxed) { return false; }
+    let mut mbr = [0u8; 512];
+    ata_read_sector_raw(0, &mut mbr) && &mbr[MARKER_AT..MARKER_AT + 8] == MARKER
+}
+
+fn clear_marker() -> bool {
+    let mut mbr = [0u8; 512];
+    if !ata_read_sector_raw(0, &mut mbr) { return false; }
+    mbr[MARKER_AT..MARKER_AT + 8].fill(0);
+    ata_write_sector_raw(0, &mbr)
+}
+
+// ------------------------------------------------------------------- flow
+
+pub(crate) struct Oobe {
+    page: u8,
+    region: usize,
+    device: [u8; 15],
+    device_len: usize,
+    user: [u8; 20],
+    user_len: usize,
+    update_result: u8,
+    hi_started: u64,
+    last_frame: u64,
+}
+
+#[derive(PartialEq, Eq)]
+pub(crate) enum Action { None, Redraw, CheckUpdates, Finish }
+
+impl Oobe {
+    pub(crate) fn new() -> Self {
+        let mut device = [0u8; 15];
+        device[..6].copy_from_slice(b"AOS-PC");
+        Oobe { page: PAGE_REGION, region: 0, device, device_len: 6, user: [0; 20],
+               user_len: 0, update_result: 0, hi_started: 0, last_frame: 0 }
+    }
+
+    fn can_continue(&self) -> bool {
+        match self.page {
+            PAGE_DEVICE => self.device_len > 0,
+            PAGE_USER => self.user.iter().take(self.user_len).any(|b| *b != b' '),
+            _ => true,
+        }
+    }
+
+    fn advance(&mut self) -> Action {
+        if !self.can_continue() { return Action::None; }
+        match self.page {
+            PAGE_REGION | PAGE_DEVICE => { self.page += 1; Action::Redraw }
+            PAGE_USER => {
+                while self.user_len > 0 && self.user[self.user_len - 1] == b' ' { self.user_len -= 1; }
+                self.page = PAGE_UPDATES;
+                self.update_result = update::CHECKING;
+                Action::CheckUpdates
+            }
+            PAGE_UPDATES if self.update_result != update::CHECKING => {
+                self.page = PAGE_HI;
+                self.hi_started = TICKS.load(Ordering::Relaxed);
+                serial_write(b"AOS OOBE greeting\r\n");
+                Action::Redraw
+            }
+            _ => Action::None,
+        }
+    }
+
+    /// True on the full-screen "Hi" screens, which hide the pointer.
+    pub(crate) fn greeting(&self) -> bool { self.page == PAGE_HI }
+
+    pub(crate) fn updates_checked(&mut self, state: u8) {
+        self.update_result = state;
+    }
+
+    pub(crate) fn key(&mut self, scan: u8, shift: bool) -> Action {
+        if self.page == PAGE_HI { return Action::None; }
+        match scan {
+            0x1c => return self.advance(),
+            0x48 if self.page == PAGE_REGION => { self.region = self.region.saturating_sub(1); return Action::Redraw; }
+            0x50 if self.page == PAGE_REGION => { self.region = (self.region + 1).min(REGIONS.len() - 1); return Action::Redraw; }
+            0x0e => {
+                match self.page {
+                    PAGE_DEVICE if self.device_len > 0 => self.device_len -= 1,
+                    PAGE_USER if self.user_len > 0 => self.user_len -= 1,
+                    _ => return Action::None,
+                }
+                return Action::Redraw;
+            }
+            _ => {}
+        }
+        let Some(byte) = scan_to_ascii(scan, shift) else { return Action::None };
+        match self.page {
+            PAGE_DEVICE => {
+                let byte = byte.to_ascii_uppercase();
+                if (byte.is_ascii_alphanumeric() || byte == b'-') && self.device_len < 15 {
+                    self.device[self.device_len] = byte;
+                    self.device_len += 1;
+                    return Action::Redraw;
+                }
+            }
+            PAGE_USER => {
+                if (byte.is_ascii_alphanumeric() || (byte == b' ' && self.user_len > 0))
+                    && self.user_len < 20 {
+                    self.user[self.user_len] = byte;
+                    self.user_len += 1;
+                    return Action::Redraw;
+                }
+            }
+            _ => {}
+        }
+        Action::None
+    }
+
+    pub(crate) fn click(&mut self, info: &BootInfo, x: usize, y: usize) -> Action {
+        if self.page == PAGE_HI { return Action::None; }
+        let (bx, by, bw, bh) = primary_button(info);
+        if x >= bx && x < bx + bw && y >= by && y < by + bh { return self.advance(); }
+        if self.page == PAGE_REGION {
+            let (lx, ly, lw) = list_origin(info);
+            if x >= lx && x < lx + lw && y >= ly && y < ly + REGIONS.len() * 40 {
+                self.region = (y - ly) / 40;
+                return Action::Redraw;
+            }
+        }
+        Action::None
+    }
+
+    /// Drives the "Hi" screens; Finish when they are done.
+    pub(crate) fn tick(&mut self, now: u64) -> Action {
+        if self.page != PAGE_HI { return Action::None; }
+        if now.wrapping_sub(self.hi_started) >= 700 { return Action::Finish; }
+        if now.wrapping_sub(self.last_frame) >= 4 { self.last_frame = now; return Action::Redraw; }
+        Action::None
+    }
+
+    /// Saves the profile, clears the first-boot marker and applies it.
+    pub(crate) fn finish(&self, disk: Option<RootInfo>) -> bool {
+        let saved = disk.is_some_and(|root| save(root, self));
+        let cleared = clear_marker();
+        let p = unsafe { &mut *core::ptr::addr_of_mut!(PROFILE) };
+        p.user = self.user;
+        p.user_len = self.user_len;
+        p.device = self.device;
+        p.device_len = self.device_len;
+        p.region = self.region;
+        p.set = true;
+        serial_write(if saved && cleared { b"AOS OOBE finished\r\n" } else { b"AOS OOBE could not save\r\n" });
+        saved && cleared
+    }
+}
+
+// --------------------------------------------------------------- drawing
+
+fn card_rect(info: &BootInfo) -> (usize, usize, usize, usize) {
+    let w = 960.min(info.width - 80);
+    let h = 580.min(info.height - 80);
+    ((info.width - w) / 2, (info.height - h) / 2, w, h)
+}
+
+fn content_x(info: &BootInfo) -> usize {
+    let (x, _, w, _) = card_rect(info);
+    x + w * 2 / 5 + 48
+}
+
+fn primary_button(info: &BootInfo) -> (usize, usize, usize, usize) {
+    let (x, y, w, h) = card_rect(info);
+    (x + w - 168, y + h - 72, 128, 40)
+}
+
+fn list_origin(info: &BootInfo) -> (usize, usize, usize) {
+    let (x, y, w, _) = card_rect(info);
+    let cx = content_x(info);
+    (cx, y + 150, x + w - 40 - cx)
+}
+
+const INK: [u8; 3] = [26, 32, 48];
+const MUTED: [u8; 3] = [92, 102, 124];
+const ACCENT: [u8; 3] = [0, 103, 192];
+
+fn text_box(info: &BootInfo, x: usize, y: usize, w: usize, text: &[u8], placeholder: &str) {
+    rounded_rect(info, x, y, w, 44, 6, [140, 148, 166], 255);
+    rounded_rect(info, x + 1, y + 1, w - 2, 42, 5, [255, 255, 255], 255);
+    fill_rect(info, x + 4, y + 41, w - 8, 2, ACCENT);
+    let shown = core::str::from_utf8(text).unwrap_or("");
+    if text.is_empty() {
+        draw_text(info, x + 14, y + 12, placeholder, 1, [150, 156, 170]);
+        fill_rect(info, x + 14, y + 11, 2, 22, INK);
+    } else {
+        draw_text(info, x + 14, y + 12, shown, 1, INK);
+        fill_rect(info, x + 15 + text_width(shown, 1), y + 11, 2, 22, INK);
+    }
+}
+
+fn illustration(info: &BootInfo, page: u8) {
+    let (x, y, w, h) = card_rect(info);
+    let pw = w * 2 / 5;
+    // Soft vertical gradient panel on the left of the card.
+    for row in 0..h {
+        let t = (row * 255 / h) as u32;
+        let rgb = [(92 * (255 - t) + 40 * t) / 255, (88 * (255 - t) + 132 * t) / 255,
+                   (224 * (255 - t) + 236 * t) / 255];
+        let inset = if row < 16 { 16 - isqrt_u64((256 - (16 - row) * (16 - row)) as u64) as usize } else { 0 };
+        let inset = if row + 16 > h { 16 - isqrt_u64((256 - (row + 16 - h) * (row + 16 - h)) as u64) as usize } else { inset };
+        fill_rect(info, x + inset, y + row, pw - inset, 1, [rgb[0] as u8, rgb[1] as u8, rgb[2] as u8]);
+    }
+    let cx = x + pw / 2;
+    let cy = y + h / 2;
+    const WHITE: [u8; 3] = [255, 255, 255];
+    circle(info, cx, cy, 84, WHITE, 40);
+    circle(info, cx, cy, 64, WHITE, 60);
+    match page {
+        PAGE_REGION => { // A globe.
+            circle(info, cx, cy, 42, WHITE, 255);
+            circle(info, cx, cy, 38, [70, 110, 230], 255);
+            fill_rect(info, cx - 38, cy - 2, 76, 4, WHITE);
+            fill_rect(info, cx - 2, cy - 38, 4, 76, WHITE);
+            for r in [26usize, 14] {
+                for a in 0..76 {
+                    let dy = a as i64 - 38;
+                    let span = r as i64 * isqrt_u64((38 * 38 - dy * dy).max(0) as u64) as i64 / 38;
+                    fill_rect(info, (cx as i64 - span) as usize, (cy as i64 + dy) as usize, 2, 1, WHITE);
+                    fill_rect(info, (cx as i64 + span - 1) as usize, (cy as i64 + dy) as usize, 2, 1, WHITE);
+                }
+            }
+        }
+        PAGE_DEVICE => { // A laptop.
+            rounded_rect(info, cx - 48, cy - 34, 96, 62, 6, WHITE, 255);
+            rounded_rect(info, cx - 42, cy - 28, 84, 50, 3, [70, 110, 230], 255);
+            rounded_rect(info, cx - 62, cy + 30, 124, 10, 4, WHITE, 255);
+        }
+        PAGE_USER => { // A person.
+            circle(info, cx, cy - 22, 20, WHITE, 255);
+            rounded_rect(info, cx - 40, cy + 6, 80, 44, 20, WHITE, 255);
+        }
+        _ => { // Two chasing arrows: updates.
+            for dy in -40i64..=40 {
+                for dx in -40i64..=40 {
+                    let d2 = dx * dx + dy * dy;
+                    if d2 < 28 * 28 || d2 > 38 * 38 { continue; }
+                    // Gaps around the north-east and south-west diagonals.
+                    let diagonal = (dx + dy).abs();
+                    if diagonal < 16 && ((dx > 0 && dy < 0) || (dx < 0 && dy > 0)) { continue; }
+                    fill_rect(info, (cx as i64 + dx) as usize, (cy as i64 + dy) as usize, 1, 1, WHITE);
+                }
+            }
+            // Arrowheads at the clockwise end of each arc.
+            for step in 0..12usize {
+                let half = 12 - step;
+                fill_rect(info, cx + 22 + step, cy - 33 - half + 6, 1, 2 * half, WHITE);
+                fill_rect(info, cx - 23 - step, cy + 27 - half + 6, 1, 2 * half, WHITE);
+            }
+        }
+    }
+}
+
+pub(crate) fn render(info: &BootInfo, oobe: &Oobe) {
+    if oobe.page == PAGE_HI { return render_hi(info, oobe); }
+    paint_wallpaper_region(info, 0, 0, info.width, info.height);
+    let (x, y, w, h) = card_rect(info);
+    for (grow, alpha) in [(20usize, 12u8), (12, 18), (5, 26)] {
+        rounded_rect(info, x.saturating_sub(grow), (y + 8).saturating_sub(grow), w + 2 * grow,
+                     h + 2 * grow, 16 + grow, [12, 18, 60], alpha);
+    }
+    rounded_rect(info, x, y, w, h, 16, [250, 251, 254], 255);
+    illustration(info, oobe.page);
+    let cx = content_x(info);
+    let right = x + w - 40;
+    let (title, subtitle) = match oobe.page {
+        PAGE_REGION => ("Is this the right country or region?", ""),
+        PAGE_DEVICE => ("Let's name your device", "Use up to 15 letters, numbers and hyphens."),
+        PAGE_USER => ("Who's going to use this device?", "What name would you like to use?"),
+        _ => ("Checking for updates", "AOS asks GitHub for the latest release."),
+    };
+    draw_text(info, cx, y + 64, title, 2, INK);
+    if !subtitle.is_empty() { draw_text(info, cx, y + 106, subtitle, 1, MUTED); }
+    match oobe.page {
+        PAGE_REGION => {
+            let (lx, ly, lw) = list_origin(info);
+            for (index, region) in REGIONS.iter().enumerate() {
+                let ry = ly + index * 40;
+                if index == oobe.region {
+                    rounded_rect(info, lx, ry, lw, 36, 6, [222, 234, 250], 255);
+                    rounded_rect(info, lx, ry + 9, 3, 18, 1, ACCENT, 255);
+                }
+                draw_text(info, lx + 18, ry + 8, region, 1, INK);
+            }
+        }
+        PAGE_DEVICE => {
+            text_box(info, cx, y + 160, right - cx, &oobe.device[..oobe.device_len], "Device name");
+            draw_text(info, cx, y + 222, "Other devices and apps see this name.", 1, MUTED);
+        }
+        PAGE_USER => {
+            text_box(info, cx, y + 160, right - cx, &oobe.user[..oobe.user_len], "Your name");
+            draw_text(info, cx, y + 222, "AOS greets you with it and uses it for your account.", 1, MUTED);
+        }
+        _ => {
+            let (line, colour): (&str, [u8; 3]) = match oobe.update_result {
+                update::CHECKING => ("Checking for updates...", INK),
+                update::UP_TO_DATE => ("You're up to date.", [16, 124, 16]),
+                update::AVAILABLE => ("An update is ready. Install it later from Update.", ACCENT),
+                _ => ("Couldn't check for updates right now. You can try later in Update.", [178, 40, 40]),
+            };
+            draw_text(info, cx, y + 170, line, 1, colour);
+        }
+    }
+    let (bx, by, bw, bh) = primary_button(info);
+    let enabled = oobe.can_continue() && !(oobe.page == PAGE_UPDATES && oobe.update_result == update::CHECKING);
+    let label = if oobe.page == PAGE_REGION { "Yes" } else { "Next" };
+    rounded_rect(info, bx, by, bw, bh, 6, if enabled { ACCENT } else { [210, 214, 222] }, 255);
+    draw_text(info, bx + (bw - text_width(label, 1)) / 2, by + 10, label, 1,
+              if enabled { [255, 255, 255] } else { [140, 146, 160] });
+    mark_dirty(0, 0, info.width, info.height);
+}
+
+/// "Hi" / "We're getting things ready" / "Let's start", over a slowly
+/// shifting colour, with a ring of dots turning underneath.
+fn render_hi(info: &BootInfo, oobe: &Oobe) {
+    let now = TICKS.load(Ordering::Relaxed).wrapping_sub(oobe.hi_started);
+    // Background drifts between deep indigo, violet and blue.
+    let palette: [[u32; 3]; 3] = [[38, 30, 120], [92, 36, 140], [20, 70, 160]];
+    let phase = (now % 600) as u32;
+    let (a, b) = (palette[(phase / 200) as usize], palette[((phase / 200 + 1) % 3) as usize]);
+    let t = (phase % 200) * 255 / 200;
+    let bg = [((a[0] * (255 - t) + b[0] * t) / 255) as u8, ((a[1] * (255 - t) + b[1] * t) / 255) as u8,
+              ((a[2] * (255 - t) + b[2] * t) / 255) as u8];
+    fill_rect(info, 0, 0, info.width, info.height, bg);
+    let mut greeting = [0u8; 32];
+    let message: &str = if now < 230 {
+        let name = &oobe.user[..oobe.user_len];
+        let first = name.split(|&c| c == b' ').next().unwrap_or(name);
+        greeting[..4].copy_from_slice(b"Hi, ");
+        greeting[4..4 + first.len()].copy_from_slice(first);
+        core::str::from_utf8(&greeting[..4 + first.len()]).unwrap_or("Hi")
+    } else if now < 480 {
+        "We're getting things ready for you"
+    } else {
+        "Let's start"
+    };
+    let cy = info.height / 2 - 40;
+    draw_text(info, (info.width - text_width(message, 2)) / 2, cy, message, 2, [255, 255, 255]);
+    let sub = "Don't turn off your PC";
+    draw_text(info, (info.width - text_width(sub, 1)) / 2, cy + 48, sub, 1, [200, 206, 236]);
+    // Spinner: five dots easing round a ring (fixed-point, no floats).
+    const RING: [(i32, i32); 32] = [(0, 30), (6, 29), (11, 28), (17, 25), (21, 21), (25, 17), (28, 11), (29, 6), (30, 0), (29, -6), (28, -11), (25, -17), (21, -21), (17, -25), (11, -28), (6, -29), (0, -30), (-6, -29), (-11, -28), (-17, -25), (-21, -21), (-25, -17), (-28, -11), (-29, -6), (-30, 0), (-29, 6), (-28, 11), (-25, 17), (-21, 21), (-17, 25), (-11, 28), (-6, 29)];
+    let sx = info.width / 2;
+    let sy = cy + 130;
+    // Position on the ring over one turn, slow at the bottom and fast over the top.
+    const EASE: [u8; 64] = [0,0,0,0,1,1,1,1,1,2,2,2,2,3,3,4,4,5,5,6,6,7,8,9,9,10,11,12,13,13,14,15,16,17,18,19,19,20,21,22,23,23,24,25,26,26,27,27,28,28,29,29,30,30,30,30,31,31,31,31,31,0,0,0];
+    for dot in 0..5u64 {
+        let t = (now / 2 + 64 - dot * 5) % 64;
+        let (dx, dy) = RING[EASE[t as usize] as usize];
+        circle(info, (sx as i32 + dx) as usize, (sy as i32 + dy) as usize, 4, [255, 255, 255], 255);
+    }
+    mark_dirty(0, 0, info.width, info.height);
+}

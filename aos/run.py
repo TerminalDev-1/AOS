@@ -81,6 +81,33 @@ def media_args(code, vars_image, data_image=None, boot_image=None, integrated=Fa
     return args
 
 
+# Modes the EDK2 QEMU video driver offers, largest first.
+VIDEO_MODES = [(2560, 1600), (2560, 1440), (1920, 1440), (1920, 1200), (1920, 1080),
+               (1680, 1050), (1600, 1200), (1600, 900), (1440, 900), (1400, 1050),
+               (1366, 768), (1360, 768), (1280, 1024), (1280, 960), (1280, 800),
+               (1280, 768), (1280, 720), (1024, 768)]
+
+
+def fitting_resolution():
+    """The largest AOS resolution that fits this screen's work area 1:1, so
+    QEMU never has to stretch (and blur) the picture."""
+    try:
+        import ctypes
+        from ctypes import wintypes
+        user32 = ctypes.windll.user32
+        user32.SetProcessDpiAwarenessContext(ctypes.c_void_p(-4))
+        area = wintypes.RECT()
+        user32.SystemParametersInfoW(0x30, 0, ctypes.byref(area), 0)
+        # Room for QEMU's title bar, menu bar and borders.
+        width, height = area.right - area.left - 16, area.bottom - area.top - 72
+    except (AttributeError, OSError):
+        return (1280, 800)
+    for mode in VIDEO_MODES:
+        if mode[0] <= width and mode[1] <= height:
+            return mode
+    return (1024, 768)
+
+
 def target_disk(size=64 * 1024 * 1024):
     """A raw disk image for AOS Setup to install onto, created blank once."""
     path = OUT / "target-disk.img"
@@ -95,6 +122,8 @@ def main():
     parser.add_argument("--skip-build", action="store_true")
     parser.add_argument("--store", action="store_true",
                         help="(kept for compatibility; the COM2 bridge always runs)")
+    parser.add_argument("--resolution", metavar="WxH",
+                        help="AOS screen size (default: largest that fits this screen unscaled)")
     parser.add_argument("--with-disk", action="store_true",
                         help="attach out/target-disk.img (blank, 64 MB) for AOS Setup")
     boot_mode = parser.add_mutually_exclusive_group()
@@ -112,7 +141,10 @@ def main():
     serial = OUT / "serial.log"
     cmd = [find_qemu(), "-machine", "pc,vmport=on", "-cpu", "qemu64", "-m", "256",
            "-vga", "std", "-net", "none", "-boot", "d" if args.iso else "c",
-           "-display", "gtk,zoom-to-fit=on"]
+           "-display", "gtk,zoom-to-fit=off"]
+    width, height = (tuple(int(n) for n in args.resolution.lower().split("x"))
+                     if args.resolution else fitting_resolution())
+    cmd += ["-fw_cfg", f"name=opt/aos/resolution,string={width}x{height}"]
     boot_image = None
     if args.installed:
         from install import DATA_PARTITION_START, build_boot_image
@@ -142,7 +174,7 @@ def main():
     # COM2 bridge: Store catalogue plus AOS Update from GitHub.
     cmd += ["-serial", f"tcp:127.0.0.1:{STORE_PORT},server=on,wait=off"]
     threading.Thread(target=serve_store, kwargs={"wait": 60}, daemon=True).start()
-    print(f"[aos] booting UEFI image; serial log: {serial}", flush=True)
+    print(f"[aos] booting UEFI image at {width}x{height}; serial log: {serial}", flush=True)
     subprocess.call(cmd)
 
 

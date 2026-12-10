@@ -1,11 +1,11 @@
 {
-  "version": "0.2.0",
+  "version": "0.3.0",
   "files": [
     {
       "name": "KERNEL.ELF",
       "path": "KERNEL.ELF",
-      "size": 280656,
-      "sha256": "bb9c9eaa9ae41724e38c20a68ff9f324824be03cb13553b5efe6be91e5fec818"
+      "size": 315512,
+      "sha256": "27ad822aaf281f779e4d5206bc66b0ebbbce717728bd1f5265c92e42bed9a22f"
     }
   ]
 }

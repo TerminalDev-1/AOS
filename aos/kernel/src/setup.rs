@@ -582,6 +582,8 @@ pub(crate) fn install(info: &BootInfo, setup: &mut Setup,
     partition(1, 0x01, DATA_PARTITION_START, seed_sectors);
     mbr[510] = 0x55;
     mbr[511] = 0xaa;
+    // Ask the installed system to run the first-boot OOBE.
+    mbr[oobe::MARKER_AT..oobe::MARKER_AT + 8].copy_from_slice(oobe::MARKER);
     if !write(0, &mbr) { return false; }
     report(setup, 4, 100);
     serial_write(b"AOS Setup finished installing\r\n");

@@ -12,6 +12,12 @@ pub(crate) const DOWNLOADING: u8 = 4;
 pub(crate) const RESTART: u8 = 5;
 pub(crate) const OFFLINE: u8 = 6;
 pub(crate) const FAILED: u8 = 7;
+pub(crate) const TESTING: u8 = 8;
+pub(crate) const TEST_PASSED: u8 = 9;
+pub(crate) const TEST_FAILED: u8 = 10;
+
+/// Scratch file the update test writes, reads back and removes.
+const TEST_FILE: &[u8; 11] = b"UPDTEST TMP";
 
 const MAX_FILES: usize = 8;
 const CHUNK: usize = 32768;
@@ -48,6 +54,8 @@ pub(crate) struct Update {
     sizes: [u32; MAX_FILES],
     count: usize,
     pub(crate) percent: u32,
+    test_bytes: u64,
+    test_step: &'static str,
     buffer: usize,
     buffer_size: usize,
 }
@@ -55,27 +63,21 @@ pub(crate) struct Update {
 impl Update {
     pub(crate) fn new(buffer: usize, buffer_size: usize) -> Self {
         Update { state: IDLE, latest: [0; 16], latest_len: 0, names: [[b' '; 11]; MAX_FILES],
-                 sizes: [0; MAX_FILES], count: 0, percent: 0, buffer, buffer_size }
+                 sizes: [0; MAX_FILES], count: 0, percent: 0, test_bytes: 0,
+                 test_step: "", buffer, buffer_size }
     }
 
     fn latest(&self) -> &str {
         core::str::from_utf8(&self.latest[..self.latest_len]).unwrap_or("?")
     }
 
-    /// Asks the bridge for the release manifest and compares versions.
-    pub(crate) fn check(&mut self) {
-        serial_write(b"AOS Update checking GitHub\r\n");
+    /// Fetches and parses the release manifest; None if the bridge or
+    /// GitHub can't be reached or the manifest is malformed.
+    fn fetch_manifest(&mut self) -> Option<()> {
         let mut manifest = [0u8; 512];
-        let Some(length) = store_fetch_timeout(b"V\n", &mut manifest, 3000) else {
-            self.state = OFFLINE;
-            serial_write(b"AOS Update service unavailable\r\n");
-            return;
-        };
+        let length = store_fetch_timeout(b"V\n", &mut manifest, 3000)?;
         let mut lines = manifest[..length].split(|&b| b == b'\n').filter(|l| !l.is_empty());
-        let Some(version) = lines.next().filter(|v| v.len() <= 16 && parse_version(v).is_some()) else {
-            self.state = FAILED;
-            return;
-        };
+        let version = lines.next().filter(|v| v.len() <= 16 && parse_version(v).is_some())?;
         self.latest[..version.len()].copy_from_slice(version);
         self.latest_len = version.len();
         self.count = 0;
@@ -91,12 +93,113 @@ impl Update {
             self.sizes[self.count] = size;
             self.count += 1;
         }
+        Some(())
+    }
+
+    /// Asks the bridge for the release manifest and compares versions.
+    pub(crate) fn check(&mut self) {
+        serial_write(b"AOS Update checking GitHub\r\n");
+        if self.fetch_manifest().is_none() {
+            self.state = OFFLINE;
+            serial_write(b"AOS Update service unavailable\r\n");
+            return;
+        }
+        let version = &self.latest[..self.latest_len];
         let newer = parse_version(version) > parse_version(kernel_version().as_bytes());
         self.state = if newer && self.count > 0 { AVAILABLE } else { UP_TO_DATE };
         serial_write(if self.state == AVAILABLE { b"AOS Update available: " }
                      else { b"AOS Update up to date: " });
+        let version = &self.latest[..self.latest_len];
         serial_write(version);
         serial_write(b"\r\n");
+    }
+
+    /// Downloads one release file into the buffer; returns its size.
+    fn download(&mut self, file: usize, done: &mut u64, total: u64,
+                progress: &mut dyn FnMut(&Update)) -> Option<usize> {
+        let size = self.sizes[file] as usize;
+        let name = self.names[file];
+        let buffer = unsafe { core::slice::from_raw_parts_mut(self.buffer as *mut u8, self.buffer_size) };
+        let mut request = [0u8; 32];
+        let mut offset = 0usize;
+        while offset < size {
+            // "C<NAME.EXT>,<offset>\n"
+            let mut n = 0;
+            request[n] = b'C'; n += 1;
+            for &byte in long_name(&name).iter().filter(|&&b| b != 0) { request[n] = byte; n += 1; }
+            request[n] = b','; n += 1;
+            let mut digits = [0u8; 10];
+            let mut value = offset;
+            let mut len = 0;
+            loop { digits[len] = b'0' + (value % 10) as u8; len += 1; value /= 10; if value == 0 { break; } }
+            for i in (0..len).rev() { request[n] = digits[i]; n += 1; }
+            request[n] = b'\n'; n += 1;
+            let want = CHUNK.min(size - offset);
+            if store_fetch_timeout(&request[..n], &mut buffer[offset..offset + want], 1500) != Some(want) {
+                serial_write(b"AOS Update download failed\r\n");
+                return None;
+            }
+            offset += want;
+            *done += want as u64;
+            self.percent = (*done * 100 / total) as u32;
+            progress(self);
+        }
+        if &name == b"KERNEL  ELF" && buffer.get(..4) != Some(&b"\x7fELF"[..]) { return None; }
+        Some(size)
+    }
+
+    /// Exercises the whole update path against the published release without
+    /// installing anything: fetch the manifest, download and verify every
+    /// file, write a scratch copy to the data volume, read it back, compare,
+    /// and delete it. The running version is left as it is.
+    pub(crate) fn test(&mut self, disk: Option<RootInfo>, progress: &mut dyn FnMut(&Update)) {
+        serial_write(b"AOS Update test started\r\n");
+        self.state = TESTING;
+        self.percent = 0;
+        self.test_bytes = 0;
+        let fail = |update: &mut Update, step: &'static str| {
+            update.state = TEST_FAILED;
+            update.test_step = step;
+            serial_write(b"AOS Update test failed: ");
+            serial_write(step.as_bytes());
+            serial_write(b"\r\n");
+        };
+        self.test_step = "Contacting GitHub";
+        progress(self);
+        if self.fetch_manifest().is_none() || self.count == 0 {
+            return fail(self, "couldn't read the release manifest");
+        }
+        let Some(root) = disk else { return fail(self, "no data volume") };
+        if self.buffer == 0 { return fail(self, "no download buffer") };
+        let total: u64 = self.sizes[..self.count].iter().map(|&s| s as u64).sum::<u64>().max(1);
+        let mut done = 0u64;
+        let half = self.buffer_size / 2;
+        for file in 0..self.count {
+            self.test_step = "Downloading";
+            if (self.sizes[file] as usize) > half {
+                return fail(self, "file too large to verify");
+            }
+            let Some(size) = self.download(file, &mut done, total, progress) else {
+                return fail(self, "download failed");
+            };
+            self.test_step = "Writing and verifying";
+            progress(self);
+            let buffer = unsafe { core::slice::from_raw_parts_mut(self.buffer as *mut u8, self.buffer_size) };
+            let (data, check) = buffer.split_at_mut(half);
+            if !save_file(root, TEST_FILE, &data[..size]) {
+                return fail(self, "couldn't write the data volume");
+            }
+            let root = read_root_info().unwrap_or(root);
+            let read = find_file(root, TEST_FILE).map(|entry| read_file(root, entry, &mut check[..size]));
+            let matches = read == Some(size) && check[..size] == data[..size];
+            let removed = delete_file(read_root_info().unwrap_or(root), TEST_FILE);
+            if !matches { return fail(self, "read-back didn't match"); }
+            if !removed { return fail(self, "couldn't remove the test file"); }
+            self.test_bytes += size as u64;
+        }
+        self.state = TEST_PASSED;
+        self.percent = 100;
+        serial_write(b"AOS Update test passed\r\n");
     }
 
     /// Downloads every file in the release and writes it to the data volume.
@@ -109,43 +212,13 @@ impl Update {
         progress(self);
         let total: u64 = self.sizes[..self.count].iter().map(|&s| s as u64).sum::<u64>().max(1);
         let mut done = 0u64;
-        let buffer = unsafe { core::slice::from_raw_parts_mut(self.buffer as *mut u8, self.buffer_size) };
         for file in 0..self.count {
-            let size = self.sizes[file] as usize;
             let name = self.names[file];
-            let mut request = [0u8; 32];
-            let mut offset = 0usize;
-            while offset < size {
-                // "C<NAME.EXT>,<offset>\n"
-                let mut n = 0;
-                request[n] = b'C'; n += 1;
-                for &byte in long_name(&name).iter().filter(|&&b| b != 0) { request[n] = byte; n += 1; }
-                request[n] = b','; n += 1;
-                let mut digits = [0u8; 10];
-                let mut value = offset;
-                let mut len = 0;
-                loop { digits[len] = b'0' + (value % 10) as u8; len += 1; value /= 10; if value == 0 { break; } }
-                for i in (0..len).rev() { request[n] = digits[i]; n += 1; }
-                request[n] = b'\n'; n += 1;
-                let want = CHUNK.min(size - offset);
-                let got = store_fetch_timeout(&request[..n], &mut buffer[offset..offset + want], 1500);
-                match got {
-                    Some(length) if length == want => {}
-                    _ => {
-                        self.state = FAILED;
-                        serial_write(b"AOS Update download failed\r\n");
-                        return false;
-                    }
-                }
-                offset += want;
-                done += want as u64;
-                self.percent = (done * 100 / total) as u32;
-                progress(self);
-            }
-            if &name == b"KERNEL  ELF" && &buffer[..4] != b"\x7fELF" {
+            let Some(size) = self.download(file, &mut done, total, progress) else {
                 self.state = FAILED;
                 return false;
-            }
+            };
+            let buffer = unsafe { core::slice::from_raw_parts(self.buffer as *const u8, size) };
             if !save_file(root, &name, &buffer[..size]) {
                 self.state = FAILED;
                 serial_write(b"AOS Update could not write the data volume\r\n");
@@ -188,7 +261,18 @@ fn long_name(short: &[u8; 11]) -> [u8; 12] {
 /// Button position inside the Update window, for mouse clicks.
 pub(crate) fn button_rect(info: &BootInfo) -> (usize, usize, usize, usize) {
     let (x, y, width, _) = window_rect(info);
-    (x + width - 232, y + 84, 200, 40)
+    (x + width - 232, y + 72, 200, 40)
+}
+
+/// The secondary "Test update" button, under the main one.
+pub(crate) fn test_button_rect(info: &BootInfo) -> (usize, usize, usize, usize) {
+    let (x, y, width, _) = window_rect(info);
+    (x + width - 232, y + 120, 200, 36)
+}
+
+/// Whether the buttons accept input (not while a transfer is running).
+pub(crate) fn idle(update: &Update) -> bool {
+    !matches!(update.state, DOWNLOADING | CHECKING | TESTING)
 }
 
 pub(crate) fn render(info: &BootInfo, update: &Update, kernel_source: u32) {
@@ -203,12 +287,15 @@ pub(crate) fn render(info: &BootInfo, update: &Update, kernel_source: u32) {
                     "The update service isn't reachable. Start AOS with run.py."),
         FAILED => ([178, 40, 40], "Update failed", "Nothing was changed. Try again later."),
         CHECKING => ([0, 103, 192], "Checking for updates...", "Contacting GitHub"),
+        TESTING => ([0, 103, 192], "Testing the update path...", update.test_step),
+        TEST_PASSED => ([16, 124, 16], "Update test passed", "Downloaded, written, read back and removed:"),
+        TEST_FAILED => ([178, 40, 40], "Update test failed", update.test_step),
         _ => ([0, 103, 192], "AOS Update", "Get the latest AOS straight from GitHub."),
     };
     // Status glyph: a ring of two arrows, or a tick when up to date.
     circle(info, x + 60, y + 104, 26, ring, 255);
     circle(info, x + 60, y + 104, 19, [248, 250, 255], 255);
-    if update.state == UP_TO_DATE {
+    if matches!(update.state, UP_TO_DATE | TEST_PASSED) {
         fill_rect(info, x + 40, y + 84, 42, 42, [248, 250, 255]);
         circle(info, x + 60, y + 104, 26, ring, 255);
         for step in 0..7 { fill_rect(info, x + 48 + step, y + 104 + step, 3, 3, [255, 255, 255]); }
@@ -223,6 +310,19 @@ pub(crate) fn render(info: &BootInfo, update: &Update, kernel_source: u32) {
     }
     draw_text(info, x + 104, y + 82, headline, 2, [28, 40, 66]);
     draw_text(info, x + 104, y + 116, detail, 1, [89, 104, 132]);
+    if update.state == TEST_PASSED {
+        let mut text = [0u8; 24];
+        let kb = (update.test_bytes + 1023) / 1024;
+        let mut digits = [0u8; 20];
+        let (mut n, mut len) = (kb, 0);
+        loop { digits[len] = b'0' + (n % 10) as u8; len += 1; n /= 10; if n == 0 { break; } }
+        for i in 0..len { text[i] = digits[len - 1 - i]; }
+        text[len..len + 3].copy_from_slice(b" KB");
+        let shown = core::str::from_utf8(&text[..len + 3]).unwrap_or("");
+        let gap = text_width(" ", 1);
+        draw_text(info, x + 104 + text_width(detail, 1) + gap, y + 116, shown, 1, [28, 40, 66]);
+        draw_text(info, x + 104, y + 140, "Nothing was installed and the version is unchanged.", 1, [89, 104, 132]);
+    }
     if update.state == AVAILABLE || update.state == RESTART {
         let gap = text_width(" ", 1);
         draw_text(info, x + 104 + text_width(detail, 1) + gap, y + 116, "AOS", 1, [28, 40, 66]);
@@ -234,17 +334,24 @@ pub(crate) fn render(info: &BootInfo, update: &Update, kernel_source: u32) {
         AVAILABLE => "Download & install",
         RESTART => "Restart now",
         OFFLINE | FAILED => "Try again",
-        DOWNLOADING | CHECKING => "",
+        DOWNLOADING | CHECKING | TESTING => "",
         _ => "Check for updates",
     };
     if !label.is_empty() {
         rounded_rect(info, bx, by, bw, bh, 8, [0, 103, 192], 255);
         draw_text(info, bx + (bw - text_width(label, 1)) / 2, by + 11, label, 1, [255, 255, 255]);
     }
-    if update.state == DOWNLOADING {
+    if idle(update) {
+        let (tx, ty, tw, th) = test_button_rect(info);
+        rounded_rect(info, tx, ty, tw, th, 8, [0, 103, 192], 255);
+        rounded_rect(info, tx + 1, ty + 1, tw - 2, th - 2, 7, [255, 255, 255], 255);
+        let label = "Test update";
+        draw_text(info, tx + (tw - text_width(label, 1)) / 2, ty + 9, label, 1, [0, 90, 170]);
+    }
+    if matches!(update.state, DOWNLOADING | TESTING) {
         let bar = width - 136;
-        rounded_rect(info, x + 104, y + 150, bar, 8, 4, [220, 226, 236], 255);
-        rounded_rect(info, x + 104, y + 150, (bar * update.percent.min(100) as usize / 100).max(8),
+        rounded_rect(info, x + 104, y + 160, bar, 8, 4, [220, 226, 236], 255);
+        rounded_rect(info, x + 104, y + 160, (bar * update.percent.min(100) as usize / 100).max(8),
                      8, 4, [0, 103, 192], 255);
     }
     // Details card.

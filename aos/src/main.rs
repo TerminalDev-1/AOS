@@ -246,6 +246,51 @@ fn u64_at(bytes: &[u8], offset: usize) -> Option<u64> {
     Some(u64::from_le_bytes(bytes.get(offset..offset + 8)?.try_into().ok()?))
 }
 
+/// The resolution run.py asks for through QEMU's firmware configuration
+/// device (`-fw_cfg name=opt/aos/resolution,string=WxH`). On other machines
+/// the device is absent and the firmware's default mode is kept.
+fn requested_resolution() -> Option<(usize, usize)> {
+    fn select(key: u16) {
+        unsafe { core::arch::asm!("out dx, ax", in("dx") 0x510u16, in("ax") key) }
+    }
+    fn read() -> u8 {
+        let value: u8;
+        unsafe { core::arch::asm!("in al, dx", out("al") value, in("dx") 0x511u16) }
+        value
+    }
+    select(0);
+    if [read(), read(), read(), read()] != *b"QEMU" { return None; }
+    select(0x19);
+    let count = u32::from_be_bytes([read(), read(), read(), read()]);
+    let mut key = None;
+    let mut size = 0usize;
+    for _ in 0..count.min(256) {
+        let entry_size = u32::from_be_bytes([read(), read(), read(), read()]) as usize;
+        let entry_key = u16::from_be_bytes([read(), read()]);
+        let _ = (read(), read());
+        let mut name = [0u8; 56];
+        for byte in name.iter_mut() { *byte = read(); }
+        if name.starts_with(b"opt/aos/resolution\0") {
+            key = Some(entry_key);
+            size = entry_size;
+        }
+    }
+    select(key?);
+    let mut text = [0u8; 16];
+    for byte in text.iter_mut().take(size.min(16)) { *byte = read(); }
+    let mut parts = text[..size.min(16)].split(|&b| b == b'x');
+    let number = |part: Option<&[u8]>| -> Option<usize> {
+        let digits = part?;
+        let mut n = 0usize;
+        for &d in digits.iter().take_while(|&&d| d != 0) {
+            if !d.is_ascii_digit() { return None; }
+            n = n * 10 + (d - b'0') as usize;
+        }
+        (n > 0).then_some(n)
+    };
+    Some((number(parts.next())?, number(parts.next())?))
+}
+
 const VERSION_TAG: &[u8] = b"AOS-KERNEL-VERSION:";
 
 /// The kernel's version as (major, minor, patch), read from the marker it embeds.
@@ -363,6 +408,14 @@ fn main() -> Status {
     let Ok(mut graphics) = boot::open_protocol_exclusive::<GraphicsOutput>(handle) else {
         return Status::DEVICE_ERROR;
     };
+    if let Some(wanted) = requested_resolution() {
+        let mode = graphics.modes().find(|mode| mode.info().resolution() == wanted);
+        match mode {
+            Some(mode) if graphics.set_mode(&mode).is_ok() =>
+                uefi::println!("AOS: display mode {}x{}", wanted.0, wanted.1),
+            _ => uefi::println!("AOS: display mode {}x{} unavailable", wanted.0, wanted.1),
+        }
+    }
     let mode = graphics.current_mode_info();
     let (width, height) = mode.resolution();
     render_boot_logo(&mut graphics, width, height);

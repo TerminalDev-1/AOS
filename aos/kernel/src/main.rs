@@ -8,6 +8,7 @@ use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
 mod gfx;
 mod io;
+mod oobe;
 mod setup;
 mod storage;
 mod update;
@@ -224,6 +225,9 @@ fn cursor_coverage(x: usize, y: usize, shape: &[(i32, i32)],
     (covered * 255 / 16) as u8
 }
 
+/// Set while a full-screen moment (the OOBE greeting) hides the pointer.
+static CURSOR_HIDDEN: AtomicBool = AtomicBool::new(false);
+
 struct Mouse {
     x: usize,
     y: usize,
@@ -333,7 +337,7 @@ impl Mouse {
     }
 
     fn draw(&mut self, info: &BootInfo) {
-        if self.drawn { return; }
+        if self.drawn || CURSOR_HIDDEN.load(Ordering::Relaxed) { return; }
         self.drawn = true;
         self.blit_cursor(info);
     }
@@ -532,6 +536,7 @@ pub extern "sysv64" fn kernel_main(info_ptr: *const BootInfo) -> ! {
         serial_write(b"AOS using writable RAM disk from boot media\r\n");
         disk = read_root_info();
     }
+    oobe::load(disk);
     serial_write(b"AOS kernel version ");
     serial_write(update::kernel_version().as_bytes());
     serial_write(if info.kernel_source == 1 { b" (installed by AOS Update)\r\n" }
@@ -604,6 +609,13 @@ pub extern "sysv64" fn kernel_main(info_ptr: *const BootInfo) -> ! {
     let mut aos_update = update::Update::new(update_buffer, UPDATE_PAGES * 4096);
     let mut aos_setup = setup::Setup::new();
     let mut setup_open = false;
+    let mut aos_oobe = oobe::Oobe::new();
+    let mut oobe_open = oobe::pending();
+    if oobe_open {
+        serial_write(b"AOS OOBE started\r\n");
+        oobe::render(info, &aos_oobe);
+        compositor_present(info, None);
+    }
     let mut start_query = [0u8; 32];
     let mut start_query_length = 0usize;
     let mut start_selection = 0usize;
@@ -661,6 +673,44 @@ pub extern "sysv64" fn kernel_main(info_ptr: *const BootInfo) -> ! {
             }
         }};
     }
+    macro_rules! oobe_action {
+        ($action:expr) => {{
+            match $action {
+                oobe::Action::Redraw => {
+                    CURSOR_HIDDEN.store(aos_oobe.greeting(), Ordering::Relaxed);
+                    oobe::render(info, &aos_oobe);
+                }
+                oobe::Action::CheckUpdates => {
+                    oobe::render(info, &aos_oobe);
+                    compositor_present(info, None);
+                    aos_update.check();
+                    aos_oobe.updates_checked(aos_update.state);
+                    oobe::render(info, &aos_oobe);
+                }
+                oobe::Action::Finish => {
+                    CURSOR_HIDDEN.store(false, Ordering::Relaxed);
+                    aos_oobe.finish(disk);
+                    disk = read_root_info();
+                    oobe_open = false;
+                    WINDOW_VISIBLE.store(true, Ordering::Relaxed);
+                    redraw_shell!();
+                }
+                oobe::Action::None => {}
+            }
+        }};
+    }
+    macro_rules! update_test {
+        () => {{
+            if update::idle(&aos_update) {
+                aos_update.test(disk, &mut |state| {
+                    update::render(info, state, info.kernel_source);
+                    compositor_present(info, None);
+                });
+                disk = read_root_info();
+                update::render(info, &aos_update, info.kernel_source);
+            }
+        }};
+    }
     macro_rules! update_action {
         () => {{
             match aos_update.state {
@@ -672,7 +722,7 @@ pub extern "sysv64" fn kernel_main(info_ptr: *const BootInfo) -> ! {
                     });
                     if installed { disk = read_root_info(); }
                 }
-                update::DOWNLOADING | update::CHECKING => {}
+                update::DOWNLOADING | update::CHECKING | update::TESTING => {}
                 _ => {
                     aos_update.state = update::CHECKING;
                     update::render(info, &aos_update, info.kernel_source);
@@ -722,6 +772,13 @@ pub extern "sysv64" fn kernel_main(info_ptr: *const BootInfo) -> ! {
                 let click = mouse_ready && if absolute_mouse {
                     mouse.absolute_event(info)
                 } else { mouse.packet_byte(scan, info) };
+                if click && oobe_open {
+                    mouse.erase(info);
+                    let action = aos_oobe.click(info, mouse.x, mouse.y);
+                    oobe_action!(action);
+                    mouse.draw(info);
+                    continue;
+                }
                 if click && setup_open {
                     mouse.erase(info);
                     let action = aos_setup.click(info, mouse.x, mouse.y);
@@ -735,6 +792,13 @@ pub extern "sysv64" fn kernel_main(info_ptr: *const BootInfo) -> ! {
                     if mouse.x >= bx && mouse.x < bx + bw && mouse.y >= by && mouse.y < by + bh {
                         mouse.erase(info);
                         update_action!();
+                        mouse.draw(info);
+                        continue;
+                    }
+                    let (tx, ty, tw, th) = update::test_button_rect(info);
+                    if mouse.x >= tx && mouse.x < tx + tw && mouse.y >= ty && mouse.y < ty + th {
+                        mouse.erase(info);
+                        update_test!();
                         mouse.draw(info);
                         continue;
                     }
@@ -915,6 +979,12 @@ pub extern "sysv64" fn kernel_main(info_ptr: *const BootInfo) -> ! {
             else if scan == 0x9d { ctrl = false; }
             else if scan == 0x2a || scan == 0x36 { shift = true; }
             else if scan == 0xaa || scan == 0xb6 { shift = false; }
+            else if scan & 0x80 == 0 && oobe_open {
+                mouse.erase(info);
+                let action = aos_oobe.key(scan, shift);
+                oobe_action!(action);
+                mouse.draw(info);
+            }
             else if scan & 0x80 == 0 && setup_open {
                 mouse.erase(info);
                 let action = aos_setup.key(info, scan);
@@ -1118,7 +1188,8 @@ pub extern "sysv64" fn kernel_main(info_ptr: *const BootInfo) -> ! {
                             } else {
                                 terminal_command(disk, info, cmd, &mut cmd_out)
                             };
-                            terminal_append(&mut terminal_output, &mut terminal_output_length, b"user@aos:~$ ");
+                            // \x01 marks a prompt line; the prompt itself is drawn from the profile.
+                            terminal_append(&mut terminal_output, &mut terminal_output_length, b"\x01");
                             terminal_append(&mut terminal_output, &mut terminal_output_length, cmd);
                             terminal_append(&mut terminal_output, &mut terminal_output_length, b"\n");
                             if out_len > 0 {
@@ -1142,6 +1213,12 @@ pub extern "sysv64" fn kernel_main(info_ptr: *const BootInfo) -> ! {
                                         &terminal_line[..terminal_length]);
                         continue;
                     }
+                }
+                if active == 8 && selected == 8 && scan == 0x14 {
+                    mouse.erase(info);
+                    update_test!();
+                    mouse.draw(info);
+                    continue;
                 }
                 match scan {
                     0x4b => selected = taskbar_step(selected, -1),
@@ -1309,7 +1386,16 @@ pub extern "sysv64" fn kernel_main(info_ptr: *const BootInfo) -> ! {
             }
         }
         let now = TICKS.load(Ordering::Relaxed);
-        if setup_open && now.wrapping_sub(last_frame) >= 2 {
+        if oobe_open && now.wrapping_sub(last_frame) >= 2 {
+            last_frame = now;
+            let action = aos_oobe.tick(now);
+            if action != oobe::Action::None {
+                mouse.erase(info);
+                oobe_action!(action);
+                mouse.draw(info);
+            }
+            compositor_present(info, if mouse_ready { Some(&mouse) } else { None });
+        } else if setup_open && now.wrapping_sub(last_frame) >= 2 {
             last_frame = now;
             let action = aos_setup.tick(now);
             if action != setup::Action::None {
@@ -1625,6 +1711,13 @@ fn render_window(info: &BootInfo, active: usize, disk: Option<RootInfo>,
         draw_text(info, x + 32, y + 192, "Resolution:", 2, [49, 68, 105]);
         draw_resolution(info, x + 178, y + 192, info.width as u32, info.height as u32);
         draw_text(info, x + 32, y + 222, "Storage: ATA PIO / FAT12", 2, [49, 68, 105]);
+        let profile = oobe::profile();
+        if profile.set {
+            draw_text(info, x + 32, y + 282, "Device:", 2, [49, 68, 105]);
+            draw_text(info, x + 140, y + 282, profile.device(), 2, [49, 68, 105]);
+            draw_text(info, x + 32, y + 312, "Region:", 2, [49, 68, 105]);
+            draw_text(info, x + 140, y + 312, oobe::REGIONS[profile.region], 2, [49, 68, 105]);
+        }
         draw_text(info, x + 32, y + 252, "Timer: PIT at about 100 Hz", 2, [49, 68, 105]);
     } else if active == 6 {
         draw_text(info, x + 32, y + 84, "POWER OPTIONS", 2, [28, 52, 105]);
@@ -2031,7 +2124,10 @@ fn terminal_command(disk: Option<RootInfo>, info: &BootInfo, line: &[u8], output
         return len;
     }
     if line == b"whoami" {
-        return copy_output(output, b"user");
+        let mut login = [0u8; 40];
+        let n = oobe::login(&mut login);
+        let at = login[..n].iter().position(|&b| b == b'@').unwrap_or(n);
+        return copy_output(output, &login[..at]);
     }
     if line == b"pwd" {
         return copy_output(output, b"/home/user");
@@ -2069,7 +2165,10 @@ fn terminal_command(disk: Option<RootInfo>, info: &BootInfo, line: &[u8], output
     if line == b"neofetch" || line == b"fetch" {
         let mut tmp = [0u8; 16];
         let mut len = 0usize;
-        len += copy_output(&mut output[len..], b"user@aos\n--------\nOS: AOS 64-bit UEFI (Rust)\nKernel: Freestanding x86_64\nDisplay: ");
+        let mut login = [0u8; 40];
+        let n = oobe::login(&mut login);
+        len += copy_output(&mut output[len..], &login[..n]);
+        len += copy_output(&mut output[len..], b"\n--------\nOS: AOS 64-bit UEFI (Rust)\nKernel: Freestanding x86_64\nDisplay: ");
         let nw = format_u32(info.width as u32, &mut tmp);
         len += copy_output(&mut output[len..], &tmp[..nw]);
         len += copy_output(&mut output[len..], b"x");
@@ -2154,7 +2253,12 @@ fn store_byte_timeout(timeout: u64) -> Option<u8> {
 
 fn store_fetch_timeout(request: &[u8], output: &mut [u8], first_timeout: u64) -> Option<usize> {
     const PORT: u16 = 0x2f8;
-    while inb(PORT + 5) & 1 != 0 { let _ = inb(PORT); }
+    // No UART at COM2 reads back 0xFF: fail at once instead of spinning.
+    if inb(PORT + 5) == 0xff { return None; }
+    for _ in 0..4096 {
+        if inb(PORT + 5) & 1 == 0 { break; }
+        let _ = inb(PORT);
+    }
     for &byte in request {
         let start = TICKS.load(Ordering::Relaxed);
         while inb(PORT + 5) & 0x20 == 0 {
@@ -2211,10 +2315,19 @@ fn render_store(info: &BootInfo, catalog: &[u8; 42 * 16], count: usize,
     }
 }
 
+fn draw_linux_prompt_width() -> usize {
+    let mut login = [0u8; 40];
+    let n = oobe::login(&mut login);
+    text_width(core::str::from_utf8(&login[..n]).unwrap_or("user@aos"), 1) + text_width(":~$ ", 1)
+}
+
 fn draw_linux_prompt(info: &BootInfo, x: usize, y: usize) -> usize {
     let mut pen = x;
-    draw_text(info, pen, y, "user@aos", 1, [82, 232, 148]);
-    pen += text_width("user@aos", 1);
+    let mut login = [0u8; 40];
+    let n = oobe::login(&mut login);
+    let login = core::str::from_utf8(&login[..n]).unwrap_or("user@aos");
+    draw_text(info, pen, y, login, 1, [82, 232, 148]);
+    pen += text_width(login, 1);
     draw_text(info, pen, y, ":", 1, [160, 176, 204]);
     pen += text_width(":", 1);
     draw_text(info, pen, y, "~", 1, [104, 188, 255]);
@@ -2272,7 +2385,7 @@ fn render_terminal(info: &BootInfo, output: &[u8], input: &[u8]) {
             end += 1;
         }
         let line = &output[idx..end];
-        let prompt_prefix = b"user@aos:~$ ";
+        let prompt_prefix = b"\x01";
         let is_prompt = line.starts_with(prompt_prefix);
 
         let mut col_px = 0usize;
@@ -2282,7 +2395,7 @@ fn render_terminal(info: &BootInfo, output: &[u8], input: &[u8]) {
                 let pen = draw_linux_prompt(info, tx + 16, ry);
                 col_px = pen - (tx + 16);
             } else {
-                col_px = text_width("user@aos:~$ ", 1);
+                col_px = draw_linux_prompt_width();
             }
         }
         let content = if is_prompt { &line[prompt_prefix.len()..] } else { line };
@@ -2499,7 +2612,9 @@ fn render_start_menu(info: &BootInfo, query: &[u8], selection: usize) {
         draw_text(info, text_x, top + 66, LABELS[app], 1, [46, 64, 100]);
     }
     blend_hline(info, x + 20, y + height - 58, width - 40, [190, 206, 235], 180);
-    draw_text(info, x + 24, y + height - 37, "Local session", 1, [89, 111, 152]);
+    let profile = oobe::profile();
+    draw_text(info, x + 24, y + height - 37,
+              if profile.set { profile.user() } else { "Local session" }, 1, [89, 111, 152]);
     rounded_rect(info, x + width - 148, y + height - 51, 44, 44, 12, APP_COLOURS[6], 255);
     draw_app_symbol(info, 6, x + width - 150, y + height - 53, APP_COLOURS[6]);
     draw_text(info, x + width - 96, y + height - 37, "Power", 1, [46, 64, 100]);

@@ -4,8 +4,8 @@ the Windows-style installer, then boot the installed disk on its own."""
 import os
 import time
 
-from PIL import Image
 
+from install import DATA_PARTITION_START
 from run import OUT, ESP, find_qemu, prepare
 from make_iso import build_iso
 from qemu import Machine
@@ -76,6 +76,8 @@ def main():
     assert mbr[510:512] == b"\x55\xaa" and mbr[446 + 4] == 0xef and mbr[462 + 4] == 0x01, \
         "Setup did not write the AOS partition table"
 
+    assert mbr[0x1a0:0x1a8] == b"AOSOOBE1", "Setup did not request the first-boot OOBE"
+
     serial.unlink(missing_ok=True)
     extra = firmware + ["-serial", f"file:{serial.as_posix()}"]
     with Machine(None, mem=256, cpu="qemu64", boot="c", snapshot=False,
@@ -84,12 +86,68 @@ def main():
         log = serial.read_bytes()
         assert b"AOS FAT12 volume found on IDE" in log, "installed disk did not boot its data volume"
         assert b"AOS using writable RAM disk" not in log
+        wait_log(b"AOS OOBE started")
+        time.sleep(.5)
+        m.screenshot(str(OUT / "oobe-region-preview.png"))
+        m.key("down")                       # United States
+        m.key("up")                         # back to United Kingdom
+        m.key("ret")
+        time.sleep(.4)
+        m.key("backspace")
+        m.key("backspace")
+        m.type("TEST")                      # AOS-TEST
+        time.sleep(.3)
+        m.screenshot(str(OUT / "oobe-device-preview.png"))
+        m.key("ret")
+        time.sleep(.4)
+        m.key("ret")                        # Next stays disabled with no name.
+        assert b"AOS OOBE greeting" not in serial.read_bytes()
+        m.type("Talmeez Ahmad")
+        time.sleep(.3)
+        m.screenshot(str(OUT / "oobe-user-preview.png"))
+        m.key("ret")
+        wait_log(b"AOS Update service unavailable")   # No bridge in this test.
+        time.sleep(.4)
+        m.screenshot(str(OUT / "oobe-updates-preview.png"))
+        m.key("ret")
+        wait_log(b"AOS OOBE greeting")
         time.sleep(1)
+        m.screenshot(str(OUT / "oobe-hi-preview.png"))
+        time.sleep(3)
+        m.screenshot(str(OUT / "oobe-ready-preview.png"))
+        wait_log(b"AOS OOBE finished", timeout=30)
+        time.sleep(1)
+        m.key("meta_l")
+        wait_log(b"AOS Start menu opened")
+        time.sleep(.6)
         m.screenshot(str(OUT / "setup-installed-desktop.png"))
-        with Image.open(OUT / "setup-installed-desktop.png") as shot:
-            assert shot.size[0] >= 640
+        m.key("esc")
+    with open(disk, "rb") as installed:
+        mbr = installed.read(512)
+        assert mbr[0x1a0:0x1a8] == bytes(8), "OOBE did not clear its first-boot marker"
+        installed.seek(DATA_PARTITION_START * 512)
+        volume = installed.read(2880 * 512)
+    assert b"user=Talmeez Ahmad\ndevice=AOS-TEST\nregion=United Kingdom\n" in volume, \
+        "OOBE answers were not saved to SETTINGS.CFG"
+
+    # Later boots go straight to the desktop with the saved profile.
+    serial.unlink(missing_ok=True)
+    with Machine(None, mem=256, cpu="qemu64", boot="c", snapshot=False,
+                 hda=str(disk), extra=extra) as m:
+        wait_log(b"Framebuffer painted by kernel", timeout=60)
+        time.sleep(1)
+        assert b"AOS OOBE started" not in serial.read_bytes(), "OOBE ran twice"
+        m.key("meta_l")
+        wait_log(b"AOS Start menu opened")
+        m.type("terminal")
+        m.key("ret")
+        wait_log(b"AOS Start launched: Terminal")
+        m.type("whoami")
+        m.key("ret")
+        time.sleep(.6)
+        m.screenshot(str(OUT / "oobe-terminal-preview.png"))
     print(f"[PASS] AOS Setup installed onto a blank {DISK_BYTES // 2**20} MB disk, "
-          "which then booted on its own")
+          "which booted on its own into the OOBE and then the desktop")
 
 
 if __name__ == "__main__":

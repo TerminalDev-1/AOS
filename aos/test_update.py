@@ -66,6 +66,11 @@ def main():
         m.key("ret")
         wait_log(b"AOS Start launched: Update")
         m.screenshot(str(OUT / "update-idle-preview.png"))
+        m.key("t")                          # Test update: full path, nothing installed.
+        wait_log(b"AOS Update test passed", timeout=120)
+        time.sleep(.3)
+        m.screenshot(str(OUT / "update-test-preview.png"))
+        assert b"AOS Update installed" not in serial.read_bytes(), "the test installed something"
         m.key("ret")
         wait_log(b"AOS Update available: " + NEW_VERSION)
         m.screenshot(str(OUT / "update-available-preview.png"))

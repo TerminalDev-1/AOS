@@ -42,6 +42,17 @@ MBR, a FAT16 EFI partition holding the loader and the FAT12 data volume,
 writing the partition table last. Boot the result on its own with
 `python aos/run.py --boot-disk`. Install AOS only appears in a live session.
 
+## First-boot OOBE
+
+Setup marks the installed disk (`AOSOOBE1` in the MBR boot-code area, which
+UEFI does not use). On its first boot AOS runs a full-screen out-of-box
+experience: country or region (Up/Down, Enter), device name (default
+`AOS-PC`), the user's name (required), an update check through the bridge,
+then "Hi, <name>" and "We're getting things ready for you". The answers are
+saved to `SETTINGS.CFG` on the data volume and the marker is cleared. The name
+appears in the Start menu, the terminal prompt becomes `name@device`
+(`whoami`, `neofetch`), and System shows the device name and region.
+
 ## AOS Update
 
 Start → **Update** checks for a newer AOS. AOS has no network stack, so the
@@ -54,6 +65,21 @@ the kernel built into the loader. To publish a release, bump `version` in
 `python aos/publish_update.py`, then commit and push `updates/`. Set
 `AOS_UPDATE_SOURCE` to a folder or URL to test against another feed. Updates
 installed in a live session are lost on restart; install AOS to keep them.
+
+**Test update** (or T in the Update window) checks the whole path without
+changing the system: it fetches the manifest, downloads every file through
+the bridge (which verifies the SHA-256), writes a scratch copy to the data
+volume, reads it back, compares it byte for byte and deletes it. The version
+stays as it is.
+
+## Display resolution
+
+`python aos/run.py` picks the largest standard mode that fits the host's
+screen (for example 1680x1050 on a 1920x1200 display), passes it to the loader
+through the QEMU `fw_cfg` entry `opt/aos/resolution`, and turns off GTK
+zoom-to-fit so every guest pixel maps to one screen pixel. Override it with
+`--resolution WxH`. Without the entry the firmware default (1280x800) is used,
+as in the tests.
 
 ## Input
 
