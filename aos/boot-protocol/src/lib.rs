@@ -1,6 +1,6 @@
 #![no_std]
 
-pub const BOOT_INFO_VERSION: u32 = 2;
+pub const BOOT_INFO_VERSION: u32 = 3;
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -19,4 +19,12 @@ pub struct BootInfo {
     /// A clean writable-in-RAM FAT12 seed, used when no ATA data disk exists.
     pub ramdisk: *mut u8,
     pub ramdisk_size: usize,
+    /// A pristine copy of the FAT12 seed, for AOS Setup to write to a new disk.
+    pub seed: *mut u8,
+    pub seed_size: usize,
+    /// This loader's BOOTX64.EFI file, for AOS Setup to install (null if unread).
+    pub loader_image: *mut u8,
+    pub loader_image_size: usize,
+    /// 0 = the kernel built into the loader, 1 = KERNEL.ELF from AOS Update.
+    pub kernel_source: u32,
 }

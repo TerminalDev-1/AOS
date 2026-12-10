@@ -1,0 +1,589 @@
+//! AOS Setup: a full-screen installer in the style of Windows Setup.
+//!
+//! It runs from the live ISO and installs AOS onto the primary-master ATA
+//! disk with the same layout as `install.py`: an MBR, a FAT16 EFI system
+//! partition holding this loader as `\EFI\BOOT\BOOTX64.EFI`, and the FAT12
+//! AOS data volume.
+
+use super::*;
+
+const PARTITION_START: u32 = 2048;
+const VOLUME_SECTORS: u32 = 65536;
+const FAT_SECTORS: u32 = 128;
+const ROOT_ENTRIES: u32 = 512;
+const ROOT_SECTORS: u32 = ROOT_ENTRIES * 32 / 512;
+const CLUSTER_SECTORS: u32 = 2;
+const DATA_LBA: u32 = 1 + 2 * FAT_SECTORS + ROOT_SECTORS;
+const DATA_PARTITION_START: u32 = PARTITION_START + VOLUME_SECTORS;
+
+pub(crate) const PAGE_LANGUAGE: u8 = 0;
+pub(crate) const PAGE_INSTALL_NOW: u8 = 1;
+pub(crate) const PAGE_LICENSE: u8 = 2;
+pub(crate) const PAGE_DISK: u8 = 3;
+pub(crate) const PAGE_INSTALLING: u8 = 4;
+pub(crate) const PAGE_RESTART: u8 = 5;
+pub(crate) const PAGE_FAILED: u8 = 6;
+
+const STEPS: [&str; 5] = [
+    "Copying AOS files",
+    "Getting files ready for installation",
+    "Installing features",
+    "Installing updates",
+    "Finishing up",
+];
+
+pub(crate) struct Setup {
+    pub(crate) page: u8,
+    pub(crate) accepted: bool,
+    pub(crate) disk_sectors: Option<u32>,
+    pub(crate) disk_has_data: bool,
+    pub(crate) step: usize,
+    pub(crate) step_percent: u32,
+    pub(crate) restart_at: u64,
+    pub(crate) seconds_left: u64,
+}
+
+/// What the shell should do after Setup handled an input.
+#[derive(PartialEq, Eq)]
+pub(crate) enum Action { None, Redraw, Close, Install, Restart }
+
+impl Setup {
+    pub(crate) fn new() -> Self {
+        Setup { page: PAGE_LANGUAGE, accepted: false, disk_sectors: None,
+                disk_has_data: false, step: 0, step_percent: 0,
+                restart_at: 0, seconds_left: 10 }
+    }
+
+    fn scan_disk(&mut self) {
+        self.disk_sectors = ata_identify_sectors();
+        let mut mbr = [0u8; 512];
+        self.disk_has_data = self.disk_sectors.is_some()
+            && ata_read_sector_raw(0, &mut mbr) && mbr.iter().any(|&b| b != 0);
+    }
+
+    fn disk_fits(&self, info: &BootInfo) -> bool {
+        let needed = DATA_PARTITION_START as u64 + (info.seed_size as u64).div_ceil(512);
+        self.disk_sectors.is_some_and(|s| s as u64 >= needed)
+            && !info.loader_image.is_null() && !info.seed.is_null()
+    }
+
+    fn can_go_next(&self, info: &BootInfo) -> bool {
+        match self.page {
+            PAGE_LANGUAGE => true,
+            PAGE_LICENSE => self.accepted,
+            PAGE_DISK => self.disk_fits(info),
+            _ => false,
+        }
+    }
+
+    fn next(&mut self, info: &BootInfo) -> Action {
+        if !self.can_go_next(info) { return Action::None; }
+        match self.page {
+            PAGE_LANGUAGE => self.page = PAGE_INSTALL_NOW,
+            PAGE_LICENSE => { self.scan_disk(); self.page = PAGE_DISK; }
+            PAGE_DISK => { self.page = PAGE_INSTALLING; return Action::Install; }
+            _ => return Action::None,
+        }
+        Action::Redraw
+    }
+
+    pub(crate) fn key(&mut self, info: &BootInfo, scan: u8) -> Action {
+        match (self.page, scan) {
+            (PAGE_INSTALLING, _) => Action::None,
+            (PAGE_RESTART, 0x1c) => Action::Restart,
+            (PAGE_FAILED, 0x1c | 0x01) => Action::Close,
+            (PAGE_RESTART, _) => Action::None,
+            (_, 0x01) => Action::Close,
+            (PAGE_INSTALL_NOW, 0x1c) => { self.page = PAGE_LICENSE; Action::Redraw }
+            (PAGE_LICENSE, 0x39) => { self.accepted = !self.accepted; Action::Redraw }
+            (_, 0x1c) => self.next(info),
+            (PAGE_LICENSE | PAGE_DISK, 0x0e) => {
+                self.page -= 1;
+                Action::Redraw
+            }
+            _ => Action::None,
+        }
+    }
+
+    pub(crate) fn click(&mut self, info: &BootInfo, x: usize, y: usize) -> Action {
+        let (dx, dy, dw, dh) = dialog_rect(info);
+        let inside = |rx: usize, ry: usize, rw: usize, rh: usize|
+            x >= rx && x < rx + rw && y >= ry && y < ry + rh;
+        // Title-bar close button.
+        if inside(dx + dw - 46, dy, 46, 40) {
+            return if matches!(self.page, PAGE_INSTALLING | PAGE_RESTART) { Action::None }
+                   else { Action::Close };
+        }
+        let (bx, by, bw, bh) = next_button(info);
+        match self.page {
+            PAGE_INSTALL_NOW => {
+                let (ix, iy, iw, ih) = install_now_button(info);
+                if inside(ix, iy, iw, ih) { self.page = PAGE_LICENSE; return Action::Redraw; }
+            }
+            PAGE_LICENSE if inside(dx + 40, dy + dh - 128, 280, 28) => {
+                self.accepted = !self.accepted;
+                return Action::Redraw;
+            }
+            PAGE_RESTART if inside(bx - 20, by, bw + 20, bh) => return Action::Restart,
+            PAGE_FAILED if inside(bx, by, bw, bh) => return Action::Close,
+            PAGE_LANGUAGE | PAGE_LICENSE | PAGE_DISK if inside(bx, by, bw, bh) => {
+                return self.next(info);
+            }
+            PAGE_LICENSE | PAGE_DISK if inside(bx - 120, by, bw, bh) => {
+                self.page -= 1;
+                return Action::Redraw;
+            }
+            _ => {}
+        }
+        Action::None
+    }
+
+    /// Restart countdown; returns Restart when it reaches zero.
+    pub(crate) fn tick(&mut self, now: u64) -> Action {
+        if self.page != PAGE_RESTART { return Action::None; }
+        let left = self.restart_at.saturating_sub(now).div_ceil(100);
+        if left == 0 { return Action::Restart; }
+        if left != self.seconds_left { self.seconds_left = left; return Action::Redraw; }
+        Action::None
+    }
+}
+
+fn dialog_rect(info: &BootInfo) -> (usize, usize, usize, usize) {
+    let w = 780.min(info.width - 40);
+    let h = 520.min(info.height - 60);
+    ((info.width - w) / 2, (info.height - h) / 2, w, h)
+}
+
+fn next_button(info: &BootInfo) -> (usize, usize, usize, usize) {
+    let (dx, dy, dw, dh) = dialog_rect(info);
+    (dx + dw - 136, dy + dh - 56, 104, 34)
+}
+
+fn install_now_button(info: &BootInfo) -> (usize, usize, usize, usize) {
+    let (dx, dy, dw, dh) = dialog_rect(info);
+    (dx + (dw - 220) / 2, dy + dh / 2 + 30, 220, 52)
+}
+
+const INK: [u8; 3] = [24, 32, 52];
+const MUTED: [u8; 3] = [92, 104, 128];
+const ACCENT: [u8; 3] = [0, 103, 192];
+
+/// Paints the whole Setup screen: backdrop, then the dialog.
+pub(crate) fn render(info: &BootInfo, setup: &Setup) {
+    backdrop(info, 0, 0, info.width, info.height);
+    render_dialog(info, setup);
+}
+
+/// Deep indigo-to-blue backdrop, like the Windows Setup background.
+fn backdrop(info: &BootInfo, x: usize, y: usize, w: usize, h: usize) {
+    for row in y..(y + h).min(info.height) {
+        let t = (row * 255 / info.height.max(1)) as u32;
+        let rgb = [(34 * (255 - t) + 18 * t) / 255, (26 * (255 - t) + 64 * t) / 255,
+                   (92 * (255 - t) + 140 * t) / 255];
+        fill_rect(info, x, row, w, 1, [rgb[0] as u8, rgb[1] as u8, rgb[2] as u8]);
+    }
+}
+
+fn button(info: &BootInfo, x: usize, y: usize, w: usize, h: usize, label: &str,
+          primary: bool, enabled: bool) {
+    let (fill, text) = match (primary, enabled) {
+        (_, false) => ([226, 229, 235], [150, 156, 168]),
+        (true, true) => (ACCENT, [255, 255, 255]),
+        (false, true) => ([238, 240, 244], INK),
+    };
+    rounded_rect(info, x, y, w, h, 4, if enabled && !primary { [196, 202, 212] } else { fill }, 255);
+    rounded_rect(info, x + 1, y + 1, w - 2, h - 2, 3, fill, 255);
+    let tw = text_width(label, 1);
+    draw_text(info, x + (w.saturating_sub(tw)) / 2, y + (h - 18) / 2, label, 1, text);
+}
+
+fn checkbox(info: &BootInfo, x: usize, y: usize, checked: bool, label: &str) {
+    rounded_rect(info, x, y + 2, 18, 18, 3, if checked { ACCENT } else { [118, 126, 142] }, 255);
+    if !checked {
+        rounded_rect(info, x + 1, y + 3, 16, 16, 2, [255, 255, 255], 255);
+    } else {
+        for step in 0..5 { fill_rect(info, x + 4 + step, y + 10 + step, 2, 2, [255, 255, 255]); }
+        for step in 0..8 { fill_rect(info, x + 8 + step, y + 14 - step, 2, 2, [255, 255, 255]); }
+    }
+    draw_text(info, x + 28, y + 2, label, 1, INK);
+}
+
+fn field(info: &BootInfo, x: usize, y: usize, w: usize, label: &str, value: &str) {
+    draw_text(info, x, y, label, 1, INK);
+    rounded_rect(info, x + 250, y - 6, w, 32, 3, [170, 178, 192], 255);
+    rounded_rect(info, x + 251, y - 5, w - 2, 30, 2, [255, 255, 255], 255);
+    draw_text(info, x + 262, y, value, 1, INK);
+    // Drop-down chevron.
+    for step in 0..5 {
+        fill_rect(info, x + 250 + w - 26 + step, y + 6 + step, 2, 2, MUTED);
+        fill_rect(info, x + 250 + w - 16 - step, y + 6 + step, 2, 2, MUTED);
+    }
+}
+
+fn format_size(sectors: u32, out: &mut [u8; 24]) -> usize {
+    // Sectors to "N.N MB" or "N.N GB".
+    let mb10 = sectors as u64 * 512 * 10 / (1024 * 1024);
+    let (value, unit): (u64, &[u8]) = if mb10 >= 10240 { (mb10 / 1024, b" GB") }
+                                      else { (mb10, b" MB") };
+    let mut digits = [0u8; 20];
+    let mut n = value / 10;
+    let mut len = 0;
+    loop { digits[len] = b'0' + (n % 10) as u8; len += 1; n /= 10; if n == 0 { break; } }
+    let mut at = 0;
+    for i in (0..len).rev() { out[at] = digits[i]; at += 1; }
+    out[at] = b'.'; out[at + 1] = b'0' + (value % 10) as u8; at += 2;
+    out[at..at + unit.len()].copy_from_slice(unit);
+    at + unit.len()
+}
+
+fn number(value: u32, out: &mut [u8; 12]) -> &str {
+    let mut digits = [0u8; 10];
+    let mut n = value;
+    let mut len = 0;
+    loop { digits[len] = b'0' + (n % 10) as u8; len += 1; n /= 10; if n == 0 { break; } }
+    for i in 0..len { out[i] = digits[len - 1 - i]; }
+    core::str::from_utf8(&out[..len]).unwrap_or("")
+}
+
+/// Paints just the dialog (used for progress updates while installing).
+pub(crate) fn render_dialog(info: &BootInfo, setup: &Setup) {
+    let (dx, dy, dw, dh) = dialog_rect(info);
+    // Repaint the backdrop under the shadow so repeated repaints never darken
+    // it, then a soft layered shadow, the window and its title bar.
+    backdrop(info, dx.saturating_sub(24), dy.saturating_sub(16), dw + 48, dh + 48);
+    for (grow, alpha) in [(22usize, 10u8), (16, 14), (10, 18), (5, 24)] {
+        rounded_rect(info, dx.saturating_sub(grow), (dy + 6).saturating_sub(grow),
+                     dw + 2 * grow, dh + 2 * grow, 8 + grow, [4, 6, 24], alpha);
+    }
+    rounded_rect(info, dx, dy, dw, dh, 8, [255, 255, 255], 255);
+    rounded_rect(info, dx, dy, dw, 40, 8, [243, 245, 249], 255);
+    fill_rect(info, dx, dy + 20, dw, 20, [243, 245, 249]);
+    fill_rect(info, dx, dy + 40, dw, 1, [222, 226, 233]);
+    draw_start_emblem_small(info, dx + 12, dy + 10);
+    draw_text(info, dx + 40, dy + 11, "AOS Setup", 1, INK);
+    if !matches!(setup.page, PAGE_INSTALLING | PAGE_RESTART) {
+        let cx = dx + dw - 23;
+        for step in 0..10 {
+            fill_rect(info, cx - 5 + step, dy + 15 + step, 1, 1, INK);
+            fill_rect(info, cx + 4 - step, dy + 15 + step, 1, 1, INK);
+        }
+    }
+    let left = dx + 40;
+    let top = dy + 72;
+    match setup.page {
+        PAGE_LANGUAGE => {
+            draw_start_emblem(info, dx + (dw - 40) / 2, top - 6);
+            let title = "AOS Setup";
+            draw_text(info, dx + (dw - text_width(title, 2)) / 2, top + 44, title, 2, INK);
+            let fw = 300.min(dw.saturating_sub(330));
+            field(info, left + 40, top + 120, fw, "Language to install:", "English (United Kingdom)");
+            field(info, left + 40, top + 172, fw, "Time and currency format:", "English (United Kingdom)");
+            field(info, left + 40, top + 224, fw, "Keyboard or input method:", "US");
+            draw_text(info, left + 40, top + 290,
+                      "Enter your language and other preferences and click \"Next\" to continue.", 1, MUTED);
+            footer(info, setup, "Next", true);
+        }
+        PAGE_INSTALL_NOW => {
+            draw_start_emblem(info, dx + (dw - 40) / 2, dy + dh / 2 - 120);
+            let title = "AOS";
+            draw_text(info, dx + (dw - text_width(title, 2)) / 2, dy + dh / 2 - 64, title, 2, INK);
+            let sub = "64-bit UEFI operating system";
+            draw_text(info, dx + (dw - text_width(sub, 1)) / 2, dy + dh / 2 - 26, sub, 1, MUTED);
+            let (ix, iy, iw, ih) = install_now_button(info);
+            rounded_rect(info, ix, iy, iw, ih, 6, ACCENT, 255);
+            let label = "Install now";
+            draw_text(info, ix + (iw - text_width(label, 2)) / 2, iy + 10, label, 2, [255, 255, 255]);
+            draw_text(info, left, dy + dh - 40, "Copyright (C) Talmeez Ahmad. Free software under the GNU GPL v3.", 1, MUTED);
+        }
+        PAGE_LICENSE => {
+            draw_text(info, left, top - 12, "Applicable notices and license terms", 2, INK);
+            rounded_rect(info, left, top + 32, dw - 80, dh - 250, 4, [196, 202, 212], 255);
+            rounded_rect(info, left + 1, top + 33, dw - 82, dh - 252, 3, [250, 251, 253], 255);
+            let lines = [
+                "AOS",
+                "Copyright (C) Talmeez Ahmad",
+                "",
+                "AOS is free software: you can redistribute it and/or modify it under",
+                "the terms of the GNU General Public License as published by the Free",
+                "Software Foundation, version 3 of the License.",
+                "",
+                "AOS is distributed in the hope that it will be useful, but WITHOUT ANY",
+                "WARRANTY; without even the implied warranty of MERCHANTABILITY or",
+                "FITNESS FOR A PARTICULAR PURPOSE. See the GNU General Public License.",
+            ];
+            for (row, line) in lines.iter().enumerate() {
+                if top + 46 + row * 22 + 20 > top + 32 + dh - 250 { break; }
+                draw_text(info, left + 16, top + 46 + row * 22, line, 1,
+                          if row == 0 { INK } else { [60, 70, 92] });
+            }
+            checkbox(info, left, dy + dh - 126, setup.accepted, "I accept the license terms");
+            draw_text(info, left, dy + dh - 92, "Space: tick the box   Backspace: back", 1, MUTED);
+            footer(info, setup, "Next", setup.accepted);
+        }
+        PAGE_DISK => {
+            draw_text(info, left, top - 12, "Where do you want to install AOS?", 2, INK);
+            let tw = dw - 80;
+            rounded_rect(info, left, top + 32, tw, 160, 4, [196, 202, 212], 255);
+            rounded_rect(info, left + 1, top + 33, tw - 2, 158, 3, [255, 255, 255], 255);
+            draw_text(info, left + 16, top + 42, "Name", 1, MUTED);
+            draw_text(info, left + tw - 360, top + 42, "Total size", 1, MUTED);
+            draw_text(info, left + tw - 240, top + 42, "Free space", 1, MUTED);
+            draw_text(info, left + tw - 110, top + 42, "Type", 1, MUTED);
+            fill_rect(info, left + 1, top + 68, tw - 2, 1, [228, 231, 237]);
+            if let Some(sectors) = setup.disk_sectors {
+                rounded_rect(info, left + 6, top + 74, tw - 12, 34, 3, [204, 228, 247], 255);
+                // A small disk glyph.
+                rounded_rect(info, left + 16, top + 82, 22, 18, 3, [110, 120, 140], 255);
+                fill_rect(info, left + 19, top + 94, 16, 2, [200, 206, 216]);
+                draw_text(info, left + 48, top + 82,
+                          if setup.disk_has_data { "Drive 0 (contains data)" }
+                          else { "Drive 0 Unallocated Space" }, 1, INK);
+                let mut size = [0u8; 24];
+                let n = format_size(sectors, &mut size);
+                let size = core::str::from_utf8(&size[..n]).unwrap_or("");
+                draw_text(info, left + tw - 360, top + 82, size, 1, INK);
+                draw_text(info, left + tw - 240, top + 82,
+                          if setup.disk_has_data { "0.0 MB" } else { size }, 1, INK);
+                draw_text(info, left + tw - 110, top + 82, "Primary", 1, INK);
+                if !setup.disk_fits(info) {
+                    draw_text(info, left, top + 210,
+                              "This drive is too small. AOS needs at least 35 MB.", 1, [178, 40, 40]);
+                } else if setup.disk_has_data {
+                    draw_text(info, left, top + 210,
+                              "Everything on this drive will be erased when AOS is installed.", 1, [178, 40, 40]);
+                } else {
+                    draw_text(info, left, top + 210,
+                              "AOS will create its EFI system and data partitions on this drive.", 1, MUTED);
+                }
+            } else {
+                draw_text(info, left + 16, top + 82, "We couldn't find any drives.", 1, INK);
+                draw_text(info, left, top + 210,
+                          "Attach an IDE disk to the primary channel, then run Setup again.", 1, [178, 40, 40]);
+            }
+            footer(info, setup, "Next", setup.disk_fits(info));
+        }
+        PAGE_INSTALLING => {
+            draw_text(info, left, top - 12, "Installing AOS", 2, INK);
+            draw_text(info, left, top + 30, "Status", 1, MUTED);
+            for (index, name) in STEPS.iter().enumerate() {
+                let y = top + 64 + index * 34;
+                let colour = if index <= setup.step { INK } else { [150, 156, 168] };
+                if index < setup.step {
+                    // Green tick.
+                    for step in 0..5 { fill_rect(info, left + 2 + step, y + 8 + step, 2, 2, [16, 124, 16]); }
+                    for step in 0..9 { fill_rect(info, left + 6 + step, y + 12 - step, 2, 2, [16, 124, 16]); }
+                }
+                draw_text(info, left + 28, y, name, 1, colour);
+                if index == setup.step {
+                    let mut text = [0u8; 12];
+                    let shown = number(setup.step_percent.min(100), &mut text);
+                    let x = left + 28 + text_width(name, 1) + 8;
+                    draw_text(info, x, y, "(", 1, colour);
+                    let x = x + text_width("(", 1);
+                    draw_text(info, x, y, shown, 1, colour);
+                    let x = x + text_width(shown, 1);
+                    draw_text(info, x, y, "%)", 1, colour);
+                }
+            }
+            draw_text(info, left, dy + dh - 92,
+                      "AOS will restart when installation finishes.", 1, MUTED);
+            // Windows-style two-stage strip along the bottom.
+            let sy = dy + dh - 46;
+            fill_rect(info, dx + 1, sy - 10, dw - 2, 1, [228, 231, 237]);
+            let half = (dw - 80) / 2;
+            fill_rect(info, left, sy, half - 8, 6, ACCENT);
+            fill_rect(info, left + half, sy, half, 6, [220, 224, 232]);
+            let overall = (setup.step as u32 * 100 + setup.step_percent.min(100)) / 5;
+            fill_rect(info, left + half, sy, half * overall as usize / 100, 6, ACCENT);
+            draw_text(info, left, sy + 12, "1  Collecting information", 1, MUTED);
+            draw_text(info, left + half, sy + 12, "2  Installing AOS", 1, INK);
+        }
+        PAGE_RESTART => {
+            draw_text(info, left, top - 12, "AOS needs to restart to continue", 2, INK);
+            let mut text = [0u8; 12];
+            let n = number(setup.seconds_left as u32, &mut text);
+            draw_text(info, left, top + 40, "Restarting in", 1, INK);
+            let x = left + text_width("Restarting in ", 1);
+            draw_text(info, x, top + 40, n, 1, INK);
+            draw_text(info, x + text_width(n, 1) + text_width(" ", 1), top + 40, "seconds", 1, INK);
+            let bw = dw - 80;
+            fill_rect(info, left, top + 76, bw, 6, [220, 224, 232]);
+            let done = (10 - setup.seconds_left.min(10)) as usize;
+            fill_rect(info, left, top + 76, bw * done / 10, 6, ACCENT);
+            draw_text(info, left, top + 110,
+                      "AOS was installed. Remove the installation media before AOS starts.", 1, MUTED);
+            let (bx, by, bw, bh) = next_button(info);
+            button(info, bx - 20, by, bw + 20, bh, "Restart now", true, true);
+        }
+        _ => {
+            draw_text(info, left, top - 12, "AOS couldn't be installed", 2, INK);
+            draw_text(info, left, top + 40,
+                      "Setup could not write to the selected drive and stopped.", 1, MUTED);
+            draw_text(info, left, top + 66, "Check the drive and run Setup again.", 1, MUTED);
+            let (bx, by, bw, bh) = next_button(info);
+            button(info, bx, by, bw, bh, "Close", true, true);
+        }
+    }
+    mark_dirty(dx.saturating_sub(24), dy.saturating_sub(16), dw + 48, dh + 48);
+}
+
+fn footer(info: &BootInfo, setup: &Setup, label: &str, enabled: bool) {
+    let (bx, by, bw, bh) = next_button(info);
+    if matches!(setup.page, PAGE_LICENSE | PAGE_DISK) {
+        button(info, bx - 120, by, bw, bh, "Back", false, true);
+    }
+    button(info, bx, by, bw, bh, label, true, enabled);
+}
+
+fn draw_start_emblem_small(info: &BootInfo, x: usize, y: usize) {
+    rounded_rect(info, x, y, 20, 20, 5, [24, 32, 52], 255);
+    draw_text(info, x + 5, y + 1, "A", 1, [80, 170, 255]);
+}
+
+/// Writes the disk. `progress` repaints after each step/percent change.
+pub(crate) fn install(info: &BootInfo, setup: &mut Setup,
+                      progress: &mut dyn FnMut(&Setup)) -> bool {
+    let image = unsafe { core::slice::from_raw_parts(info.loader_image, info.loader_image_size) };
+    let seed = unsafe { core::slice::from_raw_parts(info.seed, info.seed_size) };
+    let clusters = image.len().div_ceil(512 * CLUSTER_SECTORS as usize) as u32;
+    let mut last = (usize::MAX, u32::MAX);
+    let mut report = |setup: &mut Setup, step: usize, percent: u32| {
+        setup.step = step;
+        setup.step_percent = percent;
+        if (step, percent) != last {
+            last = (step, percent);
+            progress(setup);
+        }
+    };
+    let write = |lba: u32, sector: &[u8; 512]| ata_write_sector_raw(lba, sector);
+    serial_write(b"AOS Setup installing to drive 0\r\n");
+
+    // 1. Copying AOS files: BOOTX64.EFI into its clusters on the ESP.
+    report(setup, 0, 0);
+    let cluster_lba = |cluster: u32| PARTITION_START + DATA_LBA + (cluster - 2) * CLUSTER_SECTORS;
+    let total = clusters * CLUSTER_SECTORS;
+    for index in 0..total {
+        let mut sector = [0u8; 512];
+        let start = index as usize * 512;
+        let end = image.len().min(start + 512);
+        if end > start { sector[..end - start].copy_from_slice(&image[start..end]); }
+        let lba = cluster_lba(4 + index / CLUSTER_SECTORS) + index % CLUSTER_SECTORS;
+        if !write(lba, &sector) { return false; }
+        report(setup, 0, (index + 1) * 100 / total);
+    }
+
+    // 2. Getting files ready: FAT16 boot sector, both FATs, root and folders.
+    report(setup, 1, 0);
+    let mut boot = [0u8; 512];
+    boot[..3].copy_from_slice(b"\xeb\x3c\x90");
+    boot[3..11].copy_from_slice(b"AOS     ");
+    boot[11..13].copy_from_slice(&512u16.to_le_bytes());
+    boot[13] = CLUSTER_SECTORS as u8;
+    boot[14..16].copy_from_slice(&1u16.to_le_bytes());
+    boot[16] = 2;
+    boot[17..19].copy_from_slice(&(ROOT_ENTRIES as u16).to_le_bytes());
+    boot[21] = 0xf8;
+    boot[22..24].copy_from_slice(&(FAT_SECTORS as u16).to_le_bytes());
+    boot[24..28].copy_from_slice(&[63, 0, 255, 0]);
+    boot[28..32].copy_from_slice(&PARTITION_START.to_le_bytes());
+    boot[32..36].copy_from_slice(&VOLUME_SECTORS.to_le_bytes());
+    boot[36] = 0x80;
+    boot[38] = 0x29;
+    boot[39..43].copy_from_slice(&0xA064_2026u32.to_le_bytes());
+    boot[43..54].copy_from_slice(b"AOS EFI    ");
+    boot[54..62].copy_from_slice(b"FAT16   ");
+    boot[510] = 0x55;
+    boot[511] = 0xaa;
+    if !write(PARTITION_START, &boot) { return false; }
+    for sector_index in 0..FAT_SECTORS {
+        let mut fat = [0u8; 512];
+        for slot in 0..256u32 {
+            let entry = sector_index * 256 + slot;
+            let value: u16 = match entry {
+                0 => 0xfff8,
+                1..=3 => 0xffff,
+                e if e >= 4 && e < 4 + clusters => if e + 1 < 4 + clusters { (e + 1) as u16 } else { 0xffff },
+                _ => 0,
+            };
+            fat[slot as usize * 2..slot as usize * 2 + 2].copy_from_slice(&value.to_le_bytes());
+        }
+        for copy in 0..2 {
+            if !write(PARTITION_START + 1 + copy * FAT_SECTORS + sector_index, &fat) { return false; }
+        }
+        report(setup, 1, (sector_index + 1) * 90 / FAT_SECTORS);
+    }
+    let entry = |slot: &mut [u8], name: &[u8; 11], attributes: u8, cluster: u16, size: u32| {
+        slot[..11].copy_from_slice(name);
+        slot[11] = attributes;
+        slot[26..28].copy_from_slice(&cluster.to_le_bytes());
+        slot[28..32].copy_from_slice(&size.to_le_bytes());
+    };
+    let root_lba = PARTITION_START + 1 + 2 * FAT_SECTORS;
+    for index in 0..ROOT_SECTORS {
+        let mut sector = [0u8; 512];
+        if index == 0 { entry(&mut sector[..32], b"EFI        ", 0x10, 2, 0); }
+        if !write(root_lba + index, &sector) { return false; }
+    }
+    let mut efi = [0u8; 512];
+    entry(&mut efi[..32], b".          ", 0x10, 2, 0);
+    entry(&mut efi[32..64], b"..         ", 0x10, 0, 0);
+    entry(&mut efi[64..96], b"BOOT       ", 0x10, 3, 0);
+    let mut bootdir = [0u8; 512];
+    entry(&mut bootdir[..32], b".          ", 0x10, 3, 0);
+    entry(&mut bootdir[32..64], b"..         ", 0x10, 2, 0);
+    entry(&mut bootdir[64..96], b"BOOTX64 EFI", 0x20, 4, image.len() as u32);
+    let empty = [0u8; 512];
+    if !write(cluster_lba(2), &efi) || !write(cluster_lba(2) + 1, &empty)
+        || !write(cluster_lba(3), &bootdir) || !write(cluster_lba(3) + 1, &empty) {
+        return false;
+    }
+    report(setup, 1, 100);
+
+    // 3. Installing features: the AOS data volume.
+    report(setup, 2, 0);
+    let seed_sectors = (seed.len() / 512) as u32;
+    for index in 0..seed_sectors {
+        let mut sector = [0u8; 512];
+        sector.copy_from_slice(&seed[index as usize * 512..][..512]);
+        if !write(DATA_PARTITION_START + index, &sector) { return false; }
+        report(setup, 2, (index + 1) * 100 / seed_sectors);
+    }
+
+    // 4. Installing updates: read back and verify what was written.
+    report(setup, 3, 0);
+    let checks = [(PARTITION_START, &boot[..]), (cluster_lba(3), &bootdir[..])];
+    for (lba, expected) in checks {
+        let mut back = [0u8; 512];
+        if !ata_read_sector_raw(lba, &mut back) || back[..] != expected[..] { return false; }
+    }
+    report(setup, 3, 50);
+    for index in (0..total).step_by(97) {
+        let mut back = [0u8; 512];
+        let lba = cluster_lba(4 + index / CLUSTER_SECTORS) + index % CLUSTER_SECTORS;
+        let start = index as usize * 512;
+        let end = image.len().min(start + 512);
+        if !ata_read_sector_raw(lba, &mut back) || back[..end - start] != image[start..end] {
+            return false;
+        }
+    }
+    report(setup, 3, 100);
+
+    // 5. Finishing up: the partition table, written last so a half-finished
+    //    install never looks bootable.
+    report(setup, 4, 0);
+    let mut mbr = [0u8; 512];
+    let mut partition = |slot: usize, kind: u8, start: u32, sectors: u32| {
+        let at = 446 + slot * 16;
+        mbr[at + 4] = kind;
+        mbr[at + 8..at + 12].copy_from_slice(&start.to_le_bytes());
+        mbr[at + 12..at + 16].copy_from_slice(&sectors.to_le_bytes());
+    };
+    partition(0, 0xef, PARTITION_START, VOLUME_SECTORS);
+    partition(1, 0x01, DATA_PARTITION_START, seed_sectors);
+    mbr[510] = 0x55;
+    mbr[511] = 0xaa;
+    if !write(0, &mbr) { return false; }
+    report(setup, 4, 100);
+    serial_write(b"AOS Setup finished installing\r\n");
+    true
+}

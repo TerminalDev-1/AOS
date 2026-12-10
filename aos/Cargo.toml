@@ -1,8 +1,8 @@
 [package]
 name = "aos"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 
 [dependencies]
 boot-protocol = { path = "boot-protocol" }
-uefi = { version = "0.41", features = ["global_allocator", "panic_handler"] }
+uefi = { version = "0.41", features = ["alloc", "global_allocator", "panic_handler"] }

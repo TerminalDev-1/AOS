@@ -344,31 +344,53 @@ pub(crate) fn fat12_set(root: RootInfo, cluster: u16, value: u16) -> bool {
 }
 
 pub(crate) fn save_text(root: RootInfo, name: &[u8; 11], content: &[u8]) -> bool {
-    if content.len() > 4096 || root.sectors_per_cluster != 1 { return false; }
+    content.len() <= 4096 && save_file(root, name, content)
+}
+
+/// Writes (or replaces) a root-directory file of any size that fits the volume.
+/// The new cluster chain is fully written before the directory entry points
+/// at it, and the old chain is only released afterwards.
+pub(crate) fn save_file(root: RootInfo, name: &[u8; 11], content: &[u8]) -> bool {
+    let spc = root.sectors_per_cluster.max(1);
+    let cluster_bytes = spc as usize * 512;
     let existing = find_file(root, name);
-    let required = content.len().max(1).div_ceil(512);
-    let clusters = (root.volume_end_lba - root.data_lba) / root.sectors_per_cluster;
-    let mut chain = [0u16; 8];
-    let mut allocated = 0usize;
-    for candidate in 2..clusters + 2 {
-        if allocated == required { break; }
-        if fat12_next(root, candidate as u16) == Some(0) {
-            chain[allocated] = candidate as u16;
-            allocated += 1;
+    let required = content.len().max(1).div_ceil(cluster_bytes);
+    let clusters = (root.volume_end_lba - root.data_lba) / spc;
+    let mut first = 0u16;
+    let mut previous = 0u16;
+    let mut candidate = 2u32;
+    let release = |start: u16| {
+        let mut current = start;
+        for _ in 0..clusters {
+            if !(2..0xff8).contains(&current) { break; }
+            let next = fat12_next(root, current).unwrap_or(0x0fff);
+            if !fat12_set(root, current, 0) { break; }
+            current = next;
         }
-    }
-    if allocated != required { return false; }
+    };
     for index in 0..required {
-        let mut data = [0u8; 512];
-        let start = index * 512;
-        let end = content.len().min(start + 512);
-        if end > start { data[..end - start].copy_from_slice(&content[start..end]); }
-        let lba = root.data_lba + (chain[index] as u32 - 2) * root.sectors_per_cluster;
-        if !ata_write_sector(lba, &data) { return false; }
-    }
-    for index in 0..required {
-        let next = if index + 1 == required { 0x0fff } else { chain[index + 1] };
-        if !fat12_set(root, chain[index], next) { return false; }
+        while candidate < clusters + 2 && fat12_next(root, candidate as u16) != Some(0) {
+            candidate += 1;
+        }
+        if candidate >= clusters + 2 {
+            if first != 0 { release(first); }
+            return false;
+        }
+        let cluster = candidate as u16;
+        candidate += 1;
+        for sector in 0..spc as usize {
+            let mut data = [0u8; 512];
+            let start = index * cluster_bytes + sector * 512;
+            let end = content.len().min(start + 512);
+            if end > start { data[..end - start].copy_from_slice(&content[start..end]); }
+            let lba = root.data_lba + (cluster as u32 - 2) * spc + sector as u32;
+            if !ata_write_sector(lba, &data) { return false; }
+        }
+        // Mark it used straight away so the scan skips it, then link it in.
+        if !fat12_set(root, cluster, 0x0fff) { return false; }
+        if previous != 0 && !fat12_set(root, previous, cluster) { return false; }
+        if first == 0 { first = cluster; }
+        previous = cluster;
     }
     for sector in 0..root.sectors {
         let lba = root.lba + sector;
@@ -380,21 +402,33 @@ pub(crate) fn save_text(root: RootInfo, name: &[u8; 11], content: &[u8]) -> bool
             if &entry[..11] == name || (existing.is_none() && (entry[0] == 0 || entry[0] == 0xe5)) {
                 entry[..11].copy_from_slice(name);
                 entry[11] = 0x20;
-                entry[26..28].copy_from_slice(&chain[0].to_le_bytes());
+                entry[26..28].copy_from_slice(&first.to_le_bytes());
                 entry[28..32].copy_from_slice(&(content.len() as u32).to_le_bytes());
                 if !ata_write_sector(lba, &directory) { return false; }
-                if let Some(old) = existing {
-                    let mut current = old.first_cluster;
-                    for _ in 0..clusters {
-                        if !(2..0xff8).contains(&current) { break; }
-                        let next = fat12_next(root, current).unwrap_or(0x0fff);
-                        if !fat12_set(root, current, 0) { return false; }
-                        current = next;
-                    }
-                }
+                if let Some(old) = existing { release(old.first_cluster); }
                 return true;
             }
         }
     }
+    release(first);
     false
+}
+
+/// Sector count of the primary-master ATA disk (LBA28), straight from IDENTIFY.
+pub(crate) fn ata_identify_sectors() -> Option<u32> {
+    outb(0x1f6, 0xa0);
+    for port in 0x1f2..=0x1f5 { outb(port, 0); }
+    outb(0x1f7, 0xec);
+    if inb(0x1f7) == 0 { return None; }
+    for _ in 0..1_000_000 {
+        let status = inb(0x1f7);
+        if status & 0x01 != 0 { return None; }
+        if status & 0x88 == 0x08 {
+            let mut words = [0u16; 256];
+            for word in words.iter_mut() { *word = inw(0x1f0); }
+            let sectors = words[60] as u32 | (words[61] as u32) << 16;
+            return (sectors != 0).then_some(sectors);
+        }
+    }
+    None
 }

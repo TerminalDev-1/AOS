@@ -17,290 +17,220 @@ const SEED: &[u8] = include_bytes!("../out/seed.img");
 const PAGE: usize = 4096;
 const BOOT_LOGO: &[u8] = include_bytes!("../kernel/assets/boot-logo.bin");
 
-fn isqrt_u64(n: u64) -> u64 {
-    if n < 2 {
-        return n;
+fn sin_f32(x: f32) -> f32 {
+    // Range-reduce to [-pi, pi], then a 7th-order odd polynomial.
+    const TAU: f32 = 6.283_185_3;
+    const PI: f32 = 3.141_592_7;
+    let mut x = x % TAU;
+    if x > PI { x -= TAU; } else if x < -PI { x += TAU; }
+    let mut y = x;
+    if y > PI / 2.0 { y = PI - y; } else if y < -PI / 2.0 { y = -PI - y; }
+    let y2 = y * y;
+    y * (1.0 - y2 / 6.0 * (1.0 - y2 / 20.0 * (1.0 - y2 / 42.0)))
+}
+
+/// Hue 0..1536 around the colour wheel to a fully saturated neon colour.
+fn rainbow(hue: i32) -> (u32, u32, u32) {
+    let h = hue.rem_euclid(1536) as u32;
+    let f = h % 256;
+    // Every channel runs between 40 and 255, so the wheel has no seams.
+    let up = 40 + f * 215 / 255;
+    let down = 255 - f * 215 / 255;
+    match h / 256 {
+        0 => (255, up, 40),
+        1 => (down, 255, 40),
+        2 => (40, 255, up),
+        3 => (40, down, 255),
+        4 => (up, 40, 255),
+        _ => (255, 40, down),
     }
-    let mut x = 1u64 << ((64 - n.leading_zeros()).div_ceil(2));
-    loop {
-        let next = (x + n / x) >> 1;
-        if next >= x {
-            return x;
+}
+
+fn smooth(t: i32, len: i32) -> u32 {
+    // Smoothstep 0..=255 for t in 0..len.
+    if t <= 0 { return 0; }
+    if t >= len { return 255; }
+    let x = t as u64 * 1024 / len as u64;
+    ((x * x * (3 * 1024 - 2 * x)) * 255 / (1024 * 1024 * 1024)) as u32
+}
+
+fn box_blur(src: &[u16], dst: &mut [u16], w: usize, h: usize, r: usize, horizontal: bool) {
+    let (outer, inner) = if horizontal { (h, w) } else { (w, h) };
+    let at = |o: usize, i: usize| if horizontal { o * w + i } else { i * w + o };
+    let span = (2 * r + 1) as u32;
+    for o in 0..outer {
+        let mut sum = 0u32;
+        for i in 0..=r.min(inner - 1) { sum += src[at(o, i)] as u32; }
+        for i in 0..inner {
+            dst[at(o, i)] = (sum / span) as u16;
+            if i + r + 1 < inner { sum += src[at(o, i + r + 1)] as u32; }
+            if i >= r { sum -= src[at(o, i - r)] as u32; }
         }
-        x = next;
     }
 }
 
-fn ease_out_cubic(t: u32, max_t: u32) -> u32 {
-    // Returns 0..=255
-    if t >= max_t {
-        return 255;
-    }
-    let inv = (max_t - t) as u64;
-    let m = max_t as u64;
-    let inv3 = inv * inv * inv;
-    let m3 = m * m * m;
-    (255 - (inv3 * 255) / m3) as u32
-}
-
+/// AOS boot animation: a silver logo glistens with two rainbow sweeps,
+/// then melts into a drifting neon rainbow with a soft glow. A Windows-style
+/// ring of orbiting dots spins underneath the whole time.
 fn render_boot_logo(graphics: &mut GraphicsOutput, width: usize, height: usize) {
-    const BG: (u32, u32, u32) = (11, 15, 26);
-    let _ = graphics.blt(BltOp::VideoFill {
-        color: BltPixel::new(BG.0 as u8, BG.1 as u8, BG.2 as u8),
-        dest: (0, 0),
-        dims: (width, height),
-    });
+    const BG: (u32, u32, u32) = (7, 9, 18);
+    const GLOW: usize = 30;
+    let bg = BltPixel::new(BG.0 as u8, BG.1 as u8, BG.2 as u8);
+    let _ = graphics.blt(BltOp::VideoFill { color: bg, dest: (0, 0), dims: (width, height) });
 
     let logo_width = u16::from_le_bytes([BOOT_LOGO[0], BOOT_LOGO[1]]) as usize;
     let logo_height = u16::from_le_bytes([BOOT_LOGO[2], BOOT_LOGO[3]]) as usize;
-    let display_width = (width * 4 / 5)
-        .min(height * 3 * logo_width / (5 * logo_height))
+    let display_width = (width * 3 / 5)
+        .min(height * 2 * logo_width / (5 * logo_height))
         .max(2);
     let display_height = (display_width * logo_height / logo_width).max(2);
 
-    // Precompute the bilinearly scaled logo alpha mask once in RAM.
-    let mut logo_alpha = vec![0u8; display_width * display_height];
+    // Canvas = logo plus room for its glow.
+    let cw = (display_width + 2 * GLOW).min(width);
+    let ch = (display_height + 2 * GLOW).min(height);
+    let cx0 = (width - cw) / 2;
+    let cy0 = (height.saturating_sub(ch)) / 2 - (height / 14).min((height - ch) / 2);
+    let mut alpha = vec![0u8; cw * ch];
     for y in 0..display_height {
         let sy = y * (logo_height - 1) * 256 / (display_height - 1);
-        let y0 = sy / 256;
+        let (y0, fy) = (sy / 256, (sy % 256) as u32);
         let y1 = (y0 + 1).min(logo_height - 1);
-        let fy = (sy % 256) as u32;
         for x in 0..display_width {
             let sx = x * (logo_width - 1) * 256 / (display_width - 1);
-            let x0 = sx / 256;
+            let (x0, fx) = (sx / 256, (sx % 256) as u32);
             let x1 = (x0 + 1).min(logo_width - 1);
-            let fx = (sx % 256) as u32;
             let a = |px: usize, py: usize| BOOT_LOGO[4 + py * logo_width + px] as u32;
-            let alpha = ((a(x0, y0) * (256 - fx) + a(x1, y0) * fx) * (256 - fy)
-                + (a(x0, y1) * (256 - fx) + a(x1, y1) * fx) * fy)
-                / 65536;
-            logo_alpha[y * display_width + x] = alpha.min(255) as u8;
+            let v = ((a(x0, y0) * (256 - fx) + a(x1, y0) * fx) * (256 - fy)
+                + (a(x0, y1) * (256 - fx) + a(x1, y1) * fx) * fy) / 65536;
+            let (cx, cy) = (x + GLOW, y + GLOW);
+            if cx < cw && cy < ch { alpha[cy * cw + cx] = v.min(255) as u8; }
         }
     }
-
-    // Animation canvas centered on screen: logo + subtle top/side glow + bottom progress bar & dots.
-    let pad_x = 48usize.min(width.saturating_sub(display_width) / 2);
-    let pad_top = 56usize.min(height.saturating_sub(display_height) / 3);
-    let bar_gap = (height / 14).clamp(28, 56);
-    let bar_height = 10usize;
-    let dots_gap = 26usize;
-    let pad_bottom = bar_gap + bar_height + dots_gap + 24;
-
-    let canvas_w = (display_width + pad_x * 2).min(width);
-    let canvas_h = (pad_top + display_height + pad_bottom).min(height);
-    let canvas_x = width.saturating_sub(canvas_w) / 2;
-    let canvas_y = height.saturating_sub(canvas_h) / 2;
-    let logo_ox = (canvas_w - display_width) / 2;
-    let logo_oy = pad_top;
-
-    let bar_w = (display_width * 48 / 100).clamp(180, canvas_w.saturating_sub(32));
-    let bar_x = (canvas_w - bar_w) / 2;
-    let bar_y = (logo_oy + display_height + bar_gap).min(canvas_h.saturating_sub(bar_height + 24));
-    let dots_y = (bar_y + bar_height + dots_gap).min(canvas_h.saturating_sub(10));
-
-    // Precompute elliptical ambient glow falloff map (0..=255) strictly inside canvas bounds.
-    let cx = (canvas_w / 2) as i64;
-    let cy = (logo_oy + display_height / 2) as i64;
-    let glow_rx = (cx - 4).max(1);
-    let glow_ry = (cy - 4).min(canvas_h as i64 - 4 - cy).max(1);
-    let mut glow_map = vec![0u8; canvas_w * canvas_h];
-    for y in 0..canvas_h {
-        let dy = (y as i64 - cy) * 256 / glow_ry;
-        let dy2 = dy * dy;
-        let row_off = y * canvas_w;
-        for x in 0..canvas_w {
-            let dx = (x as i64 - cx) * 256 / glow_rx;
-            let dist2 = dx * dx + dy2;
-            if dist2 < 65536 {
-                let falloff = (65536 - dist2) as u64;
-                glow_map[row_off + x] = ((falloff * falloff * 255) / (65536 * 65536)) as u8;
-            }
-        }
+    // Glow = the logo mask blurred three times (close to a Gaussian).
+    let mut glow_a: alloc::vec::Vec<u16> = alpha.iter().map(|&v| v as u16).collect();
+    let mut tmp = vec![0u16; cw * ch];
+    for _ in 0..3 {
+        box_blur(&glow_a, &mut tmp, cw, ch, 9, true);
+        box_blur(&tmp, &mut glow_a, cw, ch, 9, false);
     }
+    let glow: alloc::vec::Vec<u8> = glow_a.iter().map(|&v| v.min(255) as u8).collect();
+    drop(glow_a);
+    drop(tmp);
 
-    // Precompute anti-aliased rounded pill coverage mask for the progress bar once.
-    let rad = ((bar_height as i64 - 1) / 2).max(1);
-    let max_d = rad * 4;
-    let mut bar_mask = vec![0u8; bar_w * bar_height];
-    for by in 0..bar_height {
-        let clamped_y = (by as i64).clamp(rad, (bar_height as i64 - 1 - rad).max(rad));
-        for bx in 0..bar_w {
-            let clamped_x = (bx as i64).clamp(rad, (bar_w as i64 - 1 - rad).max(rad));
-            let ddx = (bx as i64 - clamped_x) * 4;
-            let ddy = (by as i64 - clamped_y) * 4;
-            let dist = isqrt_u64((ddx * ddx + ddy * ddy) as u64) as i64;
-            if dist <= max_d + 2 {
-                bar_mask[by * bar_w + bx] = if dist <= max_d - 2 {
-                    255
-                } else {
-                    ((max_d + 2 - dist) * 255 / 4).clamp(0, 255) as u8
-                };
-            }
-        }
-    }
+    // Spinner canvas under the logo.
+    let sp = 96usize;
+    let spx = (width - sp) / 2;
+    let spy = (cy0 + ch + (height / 20)).min(height.saturating_sub(sp + 8));
+    let mut frame = vec![bg; cw * ch];
+    let mut spin = vec![bg; sp * sp];
 
-    // Precompute 9x9 anti-aliased dot coverage mask once.
-    let mut dot_mask = [0u8; 81];
-    for py in 0..9i64 {
-        for px in 0..9i64 {
-            let ddx = (px - 4) * 4;
-            let ddy = (py - 4) * 4;
-            let dist = isqrt_u64((ddx * ddx + ddy * ddy) as u64) as i64;
-            if dist <= 13 {
-                dot_mask[(py * 9 + px) as usize] = if dist <= 9 {
-                    255
-                } else {
-                    ((13 - dist) * 255 / 4).clamp(0, 255) as u8
-                };
-            }
-        }
-    }
+    const FADE_IN: i32 = 10;
+    const SWEEP: i32 = 22;
+    const MORPH: i32 = 20;
+    const HOLD: i32 = 34;
+    let sweep1 = FADE_IN;
+    let sweep2 = sweep1 + SWEEP;
+    let morph = sweep2 + SWEEP;
+    let total = morph + MORPH + HOLD;
+    let band = 150i32;
+    let diag_len = (cw + ch / 2) as i32;
 
-    let mut frame_buf = vec![BltPixel::new(BG.0 as u8, BG.1 as u8, BG.2 as u8); canvas_w * canvas_h];
-    let total_frames: u32 = 34;
+    for f in 0..total {
+        let fade = smooth(f + 1, FADE_IN);
+        let neon = smooth(f - morph, MORPH);
+        let drift = f * 22;
+        let sweep_pos = if f >= sweep1 && f < morph {
+            let t = (f - sweep1) % SWEEP;
+            -band + (diag_len + 2 * band) * t / (SWEEP - 1)
+        } else { -10_000 };
 
-    for frame in 0..total_frames {
-        // Phase 0..8: smooth cubic fade-in; 8..28: full logo + animated progress; 28..34: fade-out.
-        let master_alpha: u32 = if frame < 8 {
-            ease_out_cubic(frame + 1, 8)
-        } else if frame < 28 {
-            255
-        } else {
-            255 - ease_out_cubic(frame - 27, total_frames - 28)
-        };
-
-        // Diagonal specular shimmer sweeps across the logo on frames 3..19.
-        let shimmer_pos: i64 = if (3..=19).contains(&frame) {
-            ((frame - 3) as i64) * (display_width as i64 + display_height as i64) / 16
-                - (display_height as i64 / 2)
-        } else {
-            -10_000
-        };
-
-        // Progress bar fills smoothly from 0% to 100% across frames 4..28.
-        let progress_t = frame.saturating_sub(4).min(24);
-        let fill_px = (bar_w as u32 * ease_out_cubic(progress_t, 24) / 255) as usize;
-        let comet_x = if fill_px > 4 {
-            ((frame * 24) as usize) % (bar_w + 60)
-        } else {
-            0
-        };
-
-        let pulse = 200 + ((frame * 19) % 56);
-        let glow_strength = (master_alpha * pulse / 255) * 52 / 255;
-
-        for y in 0..canvas_h {
-            let row_off = y * canvas_w;
-            let in_logo_y = y >= logo_oy && y < logo_oy + display_height;
-            let ly = y.wrapping_sub(logo_oy);
-            let in_bar_y = y >= bar_y && y < bar_y + bar_height;
-            let by = y.wrapping_sub(bar_y);
-
-            for x in 0..canvas_w {
-                let mut r = BG.0;
-                let mut g = BG.1;
-                let mut b = BG.2;
-
-                let gm = glow_map[row_off + x] as u32;
-                if gm != 0 && glow_strength != 0 {
-                    let g_alpha = gm * glow_strength / 255;
-                    r = (r + (215 * g_alpha) / 255).min(255);
-                    g = (g + (34 * g_alpha) / 255).min(255);
-                    b = (b + (92 * g_alpha) / 255).min(255);
+        for y in 0..ch {
+            for x in 0..cw {
+                let i = y * cw + x;
+                let a = alpha[i] as u32 * fade / 255;
+                let g = glow[i] as u32;
+                let (hr, hg, hb) = rainbow(x as i32 * 1536 / cw as i32 + drift);
+                let (mut r, mut gg, mut b) = BG;
+                // Neon halo.
+                if g != 0 && neon != 0 {
+                    let k = g * neon / 255 * 150 / 255;
+                    r = (r + hr * k / 255).min(255);
+                    gg = (gg + hg * k / 255).min(255);
+                    b = (b + hb * k / 255).min(255);
                 }
-
-                if in_logo_y && x >= logo_ox && x < logo_ox + display_width {
-                    let lx = x - logo_ox;
-                    let raw_a = logo_alpha[ly * display_width + lx] as u32;
-                    if raw_a != 0 {
-                        let a = raw_a * master_alpha / 255;
-                        let diag = lx as i64 + (ly as i64) / 2;
-                        let sdist = (diag - shimmer_pos).abs();
-                        let sheen = if sdist < 38 {
-                            ((38 - sdist) as u32) * 115 / 38
-                        } else {
-                            0
-                        };
-                        let fg_r = (236 + sheen / 5).min(255);
-                        let fg_g = (46 + sheen).min(255);
-                        let fg_b = (64 + sheen).min(255);
-                        r = (r * (255 - a) + fg_r * a) / 255;
-                        g = (g * (255 - a) + fg_g * a) / 255;
-                        b = (b * (255 - a) + fg_b * a) / 255;
+                if a != 0 {
+                    // Base: cool silver. Neon: rainbow tube with a pale core.
+                    let (sr, sg, sb) = (196u32, 202u32, 220u32);
+                    let core = a * a / 255;
+                    let nr = (hr * (255 - core / 3) + 255 * (core / 3)) / 255;
+                    let ng = (hg * (255 - core / 3) + 255 * (core / 3)) / 255;
+                    let nb = (hb * (255 - core / 3) + 255 * (core / 3)) / 255;
+                    let mut fr = (sr * (255 - neon) + nr * neon) / 255;
+                    let mut fg = (sg * (255 - neon) + ng * neon) / 255;
+                    let mut fb = (sb * (255 - neon) + nb * neon) / 255;
+                    let d = x as i32 + y as i32 / 2 - sweep_pos;
+                    if d.abs() < band {
+                        // The glisten: a rainbow band with a bright white crest.
+                        let t = (band - d.abs()) as u32 * 255 / band as u32;
+                        let (br, bgc, bb) = rainbow(d * 1536 / (2 * band) + 768);
+                        let crest = if d.abs() < 14 { (14 - d.abs()) as u32 * 255 / 14 } else { 0 };
+                        let m = t * t / 255;
+                        fr = ((fr * (255 - m) + br * m) / 255 + crest).min(255);
+                        fg = ((fg * (255 - m) + bgc * m) / 255 + crest).min(255);
+                        fb = ((fb * (255 - m) + bb * m) / 255 + crest).min(255);
                     }
+                    r = (r * (255 - a) + fr * a) / 255;
+                    gg = (gg * (255 - a) + fg * a) / 255;
+                    b = (b * (255 - a) + fb * a) / 255;
                 }
-
-                if in_bar_y && x >= bar_x && x < bar_x + bar_w {
-                    let bx = x - bar_x;
-                    let cov = bar_mask[by * bar_w + bx] as u32;
-                    if cov != 0 {
-                        let a = cov * master_alpha / 255;
-                        let (mut tr, mut tg, mut tb) = (30u32, 39u32, 62u32);
-                        if bx < fill_px {
-                            let grad = (bx as u32 * 255) / (bar_w as u32).max(1);
-                            tr = (236 * (255 - grad) + 64 * grad) / 255;
-                            tg = (52 * (255 - grad) + 156 * grad) / 255;
-                            tb = (72 * (255 - grad) + 255 * grad) / 255;
-                            let cdist = (bx as isize - comet_x as isize).abs();
-                            if cdist < 28 {
-                                let boost = ((28 - cdist) as u32) * 140 / 28;
-                                tr = (tr + boost).min(255);
-                                tg = (tg + boost).min(255);
-                                tb = (tb + boost).min(255);
-                            }
-                        }
-                        r = (r * (255 - a) + tr * a) / 255;
-                        g = (g * (255 - a) + tg * a) / 255;
-                        b = (b * (255 - a) + tb * a) / 255;
-                    }
-                }
-
-                frame_buf[row_off + x] = BltPixel::new(r as u8, g as u8, b as u8);
+                frame[i] = BltPixel::new(r as u8, gg as u8, b as u8);
             }
         }
-
-        // 5 pulsing loading dots below the progress bar.
-        let dot_spacing = 18i64;
-        let dots_start_x = (canvas_w as i64) / 2 - 2 * dot_spacing;
-        for dot in 0..5i64 {
-            let dcx = dots_start_x + dot * dot_spacing;
-            let dcy = dots_y as i64;
-            let phase = ((frame as i64 * 2 - dot * 3).rem_euclid(20)) as u32;
-            let brightness = if phase < 5 {
-                90 + phase * 32
-            } else if phase < 10 {
-                250 - (phase - 5) * 32
-            } else {
-                90
-            };
-            let dot_a = brightness * master_alpha / 255;
-            for oy in 0..9i64 {
-                let py = dcy + oy - 4;
-                if py < 0 || py >= canvas_h as i64 { continue; }
-                for ox in 0..9i64 {
-                    let px = dcx + ox - 4;
-                    if px < 0 || px >= canvas_w as i64 { continue; }
-                    let cov = dot_mask[(oy * 9 + ox) as usize] as u32;
-                    if cov != 0 {
-                        let a = cov * dot_a / 255;
-                        let idx = py as usize * canvas_w + px as usize;
-                        let p = frame_buf[idx];
-                        let nr = (p.red as u32 * (255 - a) + 120 * a) / 255;
-                        let ng = (p.green as u32 * (255 - a) + 178 * a) / 255;
-                        let nb = (p.blue as u32 * (255 - a) + 255 * a) / 255;
-                        frame_buf[idx] = BltPixel::new(nr as u8, ng as u8, nb as u8);
-                    }
-                }
-            }
-        }
-
         let _ = graphics.blt(BltOp::BufferToVideo {
-            buffer: &frame_buf,
-            src: BltRegion::Full,
-            dest: (canvas_x, canvas_y),
-            dims: (canvas_w, canvas_h),
+            buffer: &frame, src: BltRegion::Full, dest: (cx0, cy0), dims: (cw, ch),
         });
-        boot::stall(Duration::from_millis(28));
+
+        // Windows-style spinner: five dots chase each other round a ring,
+        // slow at the bottom and fast over the top.
+        for p in spin.iter_mut() { *p = bg; }
+        let period = 42.0f32;
+        let centre = sp as f32 / 2.0;
+        let ring = 30.0f32;
+        for dot in 0..5 {
+            let t = (f as f32 - dot as f32 * 3.2) / period;
+            if t < 0.0 { continue; }
+            let phase = t - (t as i32) as f32;
+            let tau = 6.283_185_3f32;
+            let angle = tau * (phase - 0.13 * sin_f32(tau * phase));
+            let dx = sin_f32(angle) * -ring;
+            let dy = sin_f32(angle + tau / 4.0) * ring;
+            let (px, py) = (centre + dx, centre + dy);
+            let level = fade.max(160) as f32;
+            for yy in (py as i32 - 6).max(0)..(py as i32 + 7).min(sp as i32) {
+                for xx in (px as i32 - 6).max(0)..(px as i32 + 7).min(sp as i32) {
+                    let ex = xx as f32 + 0.5 - px;
+                    let ey = yy as f32 + 0.5 - py;
+                    let dist2 = ex * ex + ey * ey;
+                    let cover = if dist2 <= 12.25 { 1.0 } else if dist2 >= 20.25 { 0.0 }
+                                else { (20.25 - dist2) / 8.0 };
+                    if cover <= 0.0 { continue; }
+                    let a = (cover * level) as u32;
+                    let (tr, tg, tb) = if neon > 0 {
+                        let (nr, ng, nb) = rainbow(dot * 300 + drift);
+                        ((255 * (255 - neon) + nr * neon) / 255,
+                         (255 * (255 - neon) + ng * neon) / 255,
+                         (255 * (255 - neon) + nb * neon) / 255)
+                    } else { (255, 255, 255) };
+                    let q = &mut spin[yy as usize * sp + xx as usize];
+                    let mix = |o: u8, n: u32| ((o as u32 * (255 - a) + n * a) / 255) as u8;
+                    *q = BltPixel::new(mix(q.red, tr), mix(q.green, tg), mix(q.blue, tb));
+                }
+            }
+        }
+        let _ = graphics.blt(BltOp::BufferToVideo {
+            buffer: &spin, src: BltRegion::Full, dest: (spx, spy), dims: (sp, sp),
+        });
+        boot::stall(Duration::from_millis(14));
     }
 }
 
@@ -316,8 +246,60 @@ fn u64_at(bytes: &[u8], offset: usize) -> Option<u64> {
     Some(u64::from_le_bytes(bytes.get(offset..offset + 8)?.try_into().ok()?))
 }
 
-fn load_kernel() -> Result<usize, Status> {
-    let elf = KERNEL;
+const VERSION_TAG: &[u8] = b"AOS-KERNEL-VERSION:";
+
+/// The kernel's version as (major, minor, patch), read from the marker it embeds.
+fn kernel_version(elf: &[u8]) -> Option<(u32, u32, u32)> {
+    let at = elf.windows(VERSION_TAG.len()).position(|w| w == VERSION_TAG)? + VERSION_TAG.len();
+    let mut parts = [0u32; 3];
+    let mut index = 0;
+    let mut digits = 0;
+    for &byte in elf.get(at..at + 16)? {
+        match byte {
+            b'0'..=b'9' => { parts[index] = parts[index] * 10 + (byte - b'0') as u32; digits += 1; }
+            b'.' if index < 2 && digits > 0 => { index += 1; digits = 0; }
+            _ => break,
+        }
+    }
+    (index == 2 && digits > 0).then_some((parts[0], parts[1], parts[2]))
+}
+
+/// An updated kernel written by AOS Update: a valid KERNEL.ELF in the root of
+/// a FAT volume, used only when its version is newer than the built-in one.
+fn updated_kernel() -> Option<alloc::vec::Vec<u8>> {
+    use uefi::proto::media::fs::SimpleFileSystem;
+    let builtin = kernel_version(KERNEL)?;
+    for handle in boot::find_handles::<SimpleFileSystem>().ok()? {
+        let Ok(proto) = boot::open_protocol_exclusive::<SimpleFileSystem>(handle) else { continue };
+        let mut fs = uefi::fs::FileSystem::new(proto);
+        let Ok(candidate) = fs.read(uefi::fs::Path::new(uefi::cstr16!("\\KERNEL.ELF"))) else { continue };
+        if candidate.get(0..4) != Some(&b"\x7fELF"[..]) { continue; }
+        if let Some(version) = kernel_version(&candidate) {
+            if version > builtin {
+                uefi::println!("AOS: using updated kernel {}.{}.{}", version.0, version.1, version.2);
+                return Some(candidate);
+            }
+        }
+    }
+    None
+}
+
+/// This loader's own BOOTX64.EFI, which AOS Setup copies to the target disk.
+fn own_image() -> Option<alloc::vec::Vec<u8>> {
+    let proto = boot::get_image_file_system(boot::image_handle()).ok()?;
+    let mut fs = uefi::fs::FileSystem::new(proto);
+    fs.read(uefi::fs::Path::new(uefi::cstr16!("\\EFI\\BOOT\\BOOTX64.EFI"))).ok()
+}
+
+fn copy_to_pages(bytes: &[u8]) -> Option<*mut u8> {
+    if bytes.is_empty() { return None; }
+    let pages = boot::allocate_pages(boot::AllocateType::AnyPages, MemoryType::LOADER_DATA,
+                                     bytes.len().div_ceil(PAGE)).ok()?;
+    unsafe { copy_nonoverlapping(bytes.as_ptr(), pages.as_ptr(), bytes.len()) };
+    Some(pages.as_ptr())
+}
+
+fn load_kernel(elf: &[u8]) -> Result<usize, Status> {
     if elf.get(0..4) != Some(&b"\x7fELF"[..]) || elf.get(4) != Some(&2)
         || elf.get(5) != Some(&1) || u16_at(elf, 18) != Some(62)
     {
@@ -384,7 +366,11 @@ fn main() -> Status {
     let mode = graphics.current_mode_info();
     let (width, height) = mode.resolution();
     render_boot_logo(&mut graphics, width, height);
-    let entry = match load_kernel() {
+    let updated = updated_kernel();
+    let kernel_source = if updated.is_some() { 1 } else { 0 };
+    let image = own_image();
+    let entry = match load_kernel(updated.as_deref().unwrap_or(KERNEL))
+        .or_else(|_| load_kernel(KERNEL)) {
         Ok(entry) => entry,
         Err(status) => {
             uefi::println!("AOS: kernel ELF load failed: {:?}", status);
@@ -397,6 +383,14 @@ fn main() -> Status {
         return Status::OUT_OF_RESOURCES;
     };
     unsafe { copy_nonoverlapping(SEED.as_ptr(), ramdisk.as_ptr(), SEED.len()) };
+    let seed_copy = copy_to_pages(SEED).unwrap_or(core::ptr::null_mut());
+    let (installer, installer_size) = match image.as_deref().and_then(|bytes|
+        copy_to_pages(bytes).map(|pointer| (pointer, bytes.len()))) {
+        Some(found) => found,
+        None => (core::ptr::null_mut(), 0),
+    };
+    drop(image);
+    drop(updated);
     let mut framebuffer = graphics.frame_buffer();
     let mut info = BootInfo {
         version: BOOT_INFO_VERSION,
@@ -411,6 +405,11 @@ fn main() -> Status {
         descriptor_size: 0,
         ramdisk: ramdisk.as_ptr(),
         ramdisk_size: SEED.len(),
+        seed: seed_copy,
+        seed_size: SEED.len(),
+        loader_image: installer,
+        loader_image_size: installer_size,
+        kernel_source,
     };
     drop(framebuffer);
     drop(graphics);

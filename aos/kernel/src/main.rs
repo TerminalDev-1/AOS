@@ -8,7 +8,9 @@ use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
 mod gfx;
 mod io;
+mod setup;
 mod storage;
+mod update;
 mod user;
 
 use gfx::*;
@@ -49,7 +51,7 @@ static WINDOW_MAXIMIZED: AtomicBool = AtomicBool::new(false);
 static SHELL_ACTIVE: AtomicUsize = AtomicUsize::new(0);
 static START_OPEN: AtomicBool = AtomicBool::new(false);
 static START_POWER_OPEN: AtomicBool = AtomicBool::new(false);
-const START_BACKING_SIDE: usize = 576;
+const START_BACKING_SIDE: usize = 640;
 static START_BACKING_VALID: AtomicBool = AtomicBool::new(false);
 const WINDOW_BUTTON_WIDTH: usize = 46;
 // Decluttered taskbar: core desktop apps only (System & Power live in Start).
@@ -524,6 +526,16 @@ pub extern "sysv64" fn kernel_main(info_ptr: *const BootInfo) -> ! {
         serial_write(b"AOS using writable RAM disk from boot media\r\n");
     }
     let mut disk = read_root_info();
+    if disk.is_none() && !USE_RAM_DISK.load(Ordering::Relaxed) && info.ramdisk_size >= 512 {
+        // A blank or foreign disk: run live from RAM so Setup can install onto it.
+        USE_RAM_DISK.store(true, Ordering::Relaxed);
+        serial_write(b"AOS using writable RAM disk from boot media\r\n");
+        disk = read_root_info();
+    }
+    serial_write(b"AOS kernel version ");
+    serial_write(update::kernel_version().as_bytes());
+    serial_write(if info.kernel_source == 1 { b" (installed by AOS Update)\r\n" }
+                 else { b" (built into loader)\r\n" });
     if disk.is_some() {
         if USE_RAM_DISK.load(Ordering::Relaxed) {
             serial_write(b"AOS FAT12 volume found in RAM\r\n");
@@ -573,9 +585,11 @@ pub extern "sysv64" fn kernel_main(info_ptr: *const BootInfo) -> ! {
     let mut terminal_last = [0u8; 64];
     let mut terminal_last_length = 0usize;
     let mut terminal_output = [0u8; 2048];
-    let motd = b"AOS 0.1.0 x86_64 UEFI  -  Type 'help' or 'neofetch'\n";
-    terminal_output[..motd.len()].copy_from_slice(motd);
-    let mut terminal_output_length = motd.len();
+    let mut terminal_output_length = 0usize;
+    for part in [&b"AOS "[..], update::kernel_version().as_bytes(),
+                 b" x86_64 UEFI  -  Type 'help' or 'neofetch'\n"] {
+        terminal_append(&mut terminal_output, &mut terminal_output_length, part);
+    }
     let mut program_output = [0u8; 256];
     let mut store_catalogue = [0u8; 42 * 16];
     let mut store_count = 0usize;
@@ -585,6 +599,11 @@ pub extern "sysv64" fn kernel_main(info_ptr: *const BootInfo) -> ! {
     let mut shift = false;
     let mut notes_dirty = false;
     let mut write_dirty = false;
+    const UPDATE_PAGES: usize = 256;
+    let update_buffer = frames.allocate_contiguous(UPDATE_PAGES).unwrap_or(0) as usize;
+    let mut aos_update = update::Update::new(update_buffer, UPDATE_PAGES * 4096);
+    let mut aos_setup = setup::Setup::new();
+    let mut setup_open = false;
     let mut start_query = [0u8; 32];
     let mut start_query_length = 0usize;
     let mut start_selection = 0usize;
@@ -607,9 +626,61 @@ pub extern "sysv64" fn kernel_main(info_ptr: *const BootInfo) -> ! {
                                   store_selection, store_status),
                 3 => render_terminal(info, &terminal_output[..terminal_output_length],
                                      &terminal_line[..terminal_length]),
+                8 => update::render(info, &aos_update, info.kernel_source),
                 _ => {}
             }
             render_taskbar(info, selected);
+        }};
+    }
+    macro_rules! close_setup {
+        () => {{
+            setup_open = false;
+            serial_write(b"AOS Setup closed\r\n");
+            redraw_shell!();
+        }};
+    }
+    macro_rules! setup_action {
+        ($action:expr) => {{
+            match $action {
+                setup::Action::Redraw => setup::render_dialog(info, &aos_setup),
+                setup::Action::Close => close_setup!(),
+                setup::Action::Restart => system_restart(),
+                setup::Action::Install => {
+                    setup::render_dialog(info, &aos_setup);
+                    let ok = setup::install(info, &mut aos_setup, &mut |state| {
+                        setup::render_dialog(info, state);
+                        compositor_present(info, None);
+                    });
+                    aos_setup.page = if ok { setup::PAGE_RESTART } else { setup::PAGE_FAILED };
+                    aos_setup.restart_at = TICKS.load(Ordering::Relaxed) + 1000;
+                    aos_setup.seconds_left = 10;
+                    if !ok { serial_write(b"AOS Setup failed\r\n"); }
+                    setup::render_dialog(info, &aos_setup);
+                }
+                setup::Action::None => {}
+            }
+        }};
+    }
+    macro_rules! update_action {
+        () => {{
+            match aos_update.state {
+                update::RESTART => system_restart(),
+                update::AVAILABLE => {
+                    let installed = aos_update.install(disk, &mut |state| {
+                        update::render(info, state, info.kernel_source);
+                        compositor_present(info, None);
+                    });
+                    if installed { disk = read_root_info(); }
+                }
+                update::DOWNLOADING | update::CHECKING => {}
+                _ => {
+                    aos_update.state = update::CHECKING;
+                    update::render(info, &aos_update, info.kernel_source);
+                    compositor_present(info, None);
+                    aos_update.check();
+                }
+            }
+            update::render(info, &aos_update, info.kernel_source);
         }};
     }
     macro_rules! redraw_shell {
@@ -624,7 +695,14 @@ pub extern "sysv64" fn kernel_main(info_ptr: *const BootInfo) -> ! {
         }};
     }
     macro_rules! activate_application {
-        ($app:expr) => {{
+        ($app:expr) => {{ if $app == 9 {
+            START_OPEN.store(false, Ordering::Relaxed);
+            START_POWER_OPEN.store(false, Ordering::Relaxed);
+            aos_setup = setup::Setup::new();
+            setup_open = true;
+            setup::render(info, &aos_setup);
+            serial_write(b"AOS Setup opened\r\n");
+        } else {
             selected = $app;
             active = selected;
             opened_file = None;
@@ -632,7 +710,7 @@ pub extern "sysv64" fn kernel_main(info_ptr: *const BootInfo) -> ! {
             START_POWER_OPEN.store(false, Ordering::Relaxed);
             WINDOW_VISIBLE.store(true, Ordering::Relaxed);
             redraw_current_window!();
-        }};
+        } }};
     }
     loop {
         compositor_present(info, if mouse_ready { Some(&mouse) } else { None });
@@ -644,6 +722,23 @@ pub extern "sysv64" fn kernel_main(info_ptr: *const BootInfo) -> ! {
                 let click = mouse_ready && if absolute_mouse {
                     mouse.absolute_event(info)
                 } else { mouse.packet_byte(scan, info) };
+                if click && setup_open {
+                    mouse.erase(info);
+                    let action = aos_setup.click(info, mouse.x, mouse.y);
+                    setup_action!(action);
+                    mouse.draw(info);
+                    continue;
+                }
+                if click && WINDOW_VISIBLE.load(Ordering::Relaxed) && active == 8
+                    && !START_OPEN.load(Ordering::Relaxed) {
+                    let (bx, by, bw, bh) = update::button_rect(info);
+                    if mouse.x >= bx && mouse.x < bx + bw && mouse.y >= by && mouse.y < by + bh {
+                        mouse.erase(info);
+                        update_action!();
+                        mouse.draw(info);
+                        continue;
+                    }
+                }
                 if click {
                     let taskbar_y = info.height - TASKBAR_BUFFER_HEIGHT;
                     if mouse.y >= taskbar_y && mouse.x < TASKBAR_APPS_X - 8 {
@@ -693,7 +788,7 @@ pub extern "sysv64" fn kernel_main(info_ptr: *const BootInfo) -> ! {
                                              else { b"AOS Start power menu closed\r\n" });
                                 continue;
                             } else if mouse.x < sx + 306 && mouse.y >= sy + 112
-                                && mouse.y < sy + 112 + 7 * 48 {
+                                && mouse.y < sy + 112 + START_APPS.len() * 48 {
                                 app = start_app_at(&start_query[..start_query_length],
                                                     (mouse.y - sy - 112) / 48);
                             } else if mouse.x >= sx + 330 && mouse.x < sx + 514
@@ -820,6 +915,12 @@ pub extern "sysv64" fn kernel_main(info_ptr: *const BootInfo) -> ! {
             else if scan == 0x9d { ctrl = false; }
             else if scan == 0x2a || scan == 0x36 { shift = true; }
             else if scan == 0xaa || scan == 0xb6 { shift = false; }
+            else if scan & 0x80 == 0 && setup_open {
+                mouse.erase(info);
+                let action = aos_setup.key(info, scan);
+                setup_action!(action);
+                mouse.draw(info);
+            }
             else if scan & 0x80 == 0 {
                 if scan == 0x5b || scan == 0x5c || (ctrl && scan == 0x01) {
                     let open = !START_OPEN.load(Ordering::Relaxed);
@@ -1092,6 +1193,8 @@ pub extern "sysv64" fn kernel_main(info_ptr: *const BootInfo) -> ! {
                             } else if active == 3 {
                                 render_terminal(info, &terminal_output[..terminal_output_length],
                                                 &terminal_line[..terminal_length]);
+                            } else if active == 8 {
+                                update::render(info, &aos_update, info.kernel_source);
                             }
                             serial_write(b"Taskbar application selected: ");
                             serial_hex(active as u64);
@@ -1119,6 +1222,10 @@ pub extern "sysv64" fn kernel_main(info_ptr: *const BootInfo) -> ! {
                             }
                         } else if active == 6 {
                             system_power_off();
+                        } else if active == 8 {
+                            mouse.erase(info);
+                            update_action!();
+                            mouse.draw(info);
                         } else if active == 5 {
                             let result = disk.and_then(|root| native_program_at(root, program_selection)
                                 .and_then(|file| {
@@ -1202,7 +1309,16 @@ pub extern "sysv64" fn kernel_main(info_ptr: *const BootInfo) -> ! {
             }
         }
         let now = TICKS.load(Ordering::Relaxed);
-        if now.wrapping_sub(last_frame) >= 2 {
+        if setup_open && now.wrapping_sub(last_frame) >= 2 {
+            last_frame = now;
+            let action = aos_setup.tick(now);
+            if action != setup::Action::None {
+                mouse.erase(info);
+                setup_action!(action);
+                mouse.draw(info);
+            }
+            compositor_present(info, if mouse_ready { Some(&mouse) } else { None });
+        } else if now.wrapping_sub(last_frame) >= 2 {
             last_frame = now;
             if notes_dirty && active == 1 && WINDOW_VISIBLE.load(Ordering::Relaxed)
                 && !START_OPEN.load(Ordering::Relaxed) {
@@ -1355,10 +1471,12 @@ fn install_timer(frames: &mut FrameAllocator<'_>) -> Option<u64> {
     Some(table)
 }
 
-const LABELS: [&str; 8] = ["Files", "Notes", "System", "Terminal", "Store", "Programs", "Power", "Write"];
-const APP_COLOURS: [[u8; 3]; 8] = [
+const LABELS: [&str; 10] = ["Files", "Notes", "System", "Terminal", "Store", "Programs", "Power",
+                            "Write", "Update", "Install AOS"];
+const APP_COLOURS: [[u8; 3]; 10] = [
     [71, 148, 244], [245, 178, 75], [105, 145, 218], [38, 53, 86],
     [74, 185, 207], [132, 115, 226], [224, 99, 118], [78, 122, 230],
+    [46, 164, 120], [92, 98, 218],
 ];
 
 fn system_power_off() -> ! {
@@ -1907,7 +2025,10 @@ fn terminal_command(disk: Option<RootInfo>, info: &BootInfo, line: &[u8], output
         );
     }
     if line == b"ver" || line == b"uname" || line == b"uname -a" {
-        return copy_output(output, b"AOS 0.1.0 x86_64 UEFI freestanding-rust");
+        let mut len = copy_output(output, b"AOS ");
+        len += copy_output(&mut output[len..], update::kernel_version().as_bytes());
+        len += copy_output(&mut output[len..], b" x86_64 UEFI freestanding-rust");
+        return len;
     }
     if line == b"whoami" {
         return copy_output(output, b"user");
@@ -2295,24 +2416,30 @@ fn render_taskbar(info: &BootInfo, selected: usize) {
     mark_dirty(0, y, info.width, TASKBAR_BUFFER_HEIGHT);
 }
 
-const START_APPS: [usize; 7] = [0, 1, 7, 3, 5, 4, 2];
+const START_APPS: [usize; 9] = [0, 1, 7, 3, 5, 4, 2, 8, 9];
+
+/// Install AOS is only offered while running live from the boot media.
+fn start_app_visible(app: usize) -> bool {
+    app != 9 || USE_RAM_DISK.load(Ordering::Relaxed)
+}
 const START_PINS: [usize; 6] = [7, 1, 0, 2, 3, 4];
 
 fn start_matches(app: usize, query: &[u8]) -> bool {
-    query.is_empty() || LABELS[app].as_bytes().windows(query.len()).any(|part|
-        part.iter().zip(query).all(|(a, b)| a.to_ascii_lowercase() == b.to_ascii_lowercase()))
+    let matches = |name: &str| name.as_bytes().windows(query.len()).any(|part|
+        part.iter().zip(query).all(|(a, b)| a.to_ascii_lowercase() == b.to_ascii_lowercase()));
+    query.is_empty() || matches(LABELS[app]) || (app == 9 && matches("Setup"))
 }
 
 fn start_app_at(query: &[u8], index: usize) -> Option<usize> {
-    START_APPS.into_iter().filter(|&app| start_matches(app, query)).nth(index)
+    START_APPS.into_iter().filter(|&app| start_app_visible(app) && start_matches(app, query)).nth(index)
 }
 
 fn start_app_count(query: &[u8]) -> usize {
-    START_APPS.into_iter().filter(|&app| start_matches(app, query)).count()
+    START_APPS.into_iter().filter(|&app| start_app_visible(app) && start_matches(app, query)).count()
 }
 
 fn start_menu_rect(info: &BootInfo) -> (usize, usize, usize, usize) {
-    let height = 540.min(info.height - TASKBAR_BUFFER_HEIGHT - 16);
+    let height = 620.min(info.height - TASKBAR_BUFFER_HEIGHT - 16);
     (0, info.height - TASKBAR_BUFFER_HEIGHT - height, 540.min(info.width), height)
 }
 
@@ -2469,6 +2596,24 @@ fn draw_app_symbol(info: &BootInfo, app: usize, x: usize, y: usize,
             rounded_rect(info, x + 15, y + 23, 17, 2, 1, [154, 181, 235], 255);
             rounded_rect(info, x + 15, y + 29, 12, 2, 1, [154, 181, 235], 255);
             rounded_rect(info, x + 30, y + 28, 4, 12, 2, background, 255);
+        }
+        8 => { // Update: two chasing arrows round a ring
+            circle(info, x + 24, y + 24, 13, WHITE, 255);
+            circle(info, x + 24, y + 24, 9, background, 255);
+            fill_rect(info, x + 30, y + 8, 12, 14, background);
+            fill_rect(info, x + 6, y + 26, 12, 14, background);
+            for step in 0..5 {
+                fill_rect(info, x + 33 - step, y + 15 - step, 2 * step + 2, 2, WHITE);
+                fill_rect(info, x + 11 - step, y + 31 + step, 2 * step + 2, 2, WHITE);
+            }
+        }
+        9 => { // Install AOS: a disk with a downward arrow
+            rounded_rect(info, x + 9, y + 28, 30, 13, 4, WHITE, 255);
+            circle(info, x + 33, y + 34, 2, background, 255);
+            rounded_rect(info, x + 22, y + 7, 4, 15, 2, WHITE, 255);
+            for step in 0..7 {
+                fill_rect(info, x + 18 + step, y + 17 + step, 12 - 2 * step, 2, WHITE);
+            }
         }
         _ => {}
     }

@@ -14,6 +14,8 @@ From the repository root, build and test:
 python aos/build.py
 python aos/test.py
 python aos/test_iso.py
+python aos/test_setup.py
+python aos/test_update.py
 ```
 
 Every full build creates a fresh `aos/out/aos.iso`. The build generates its
@@ -21,13 +23,39 @@ FAT12 data volume directly, compiles the kernel and UEFI loader, and packages
 the loader and seed in a UEFI El Torito ISO. The build does not use 16-bit
 source or a BIOS disk image.
 
-Boot the live ISO in QEMU with `python aos/run.py`. Add `--store` to serve
-native applications over the guest's second serial port. Live saves go to a
-RAM-backed data volume and disappear on shutdown. Use
-`python aos/run.py --installed --store` for a combined EFI/data disk with
-persistent files. `python aos/install.py` refreshes that image while preserving
+Boot the live ISO in QEMU with `python aos/run.py`. The launcher always runs
+the host bridge on the guest's second serial port, which serves the Store
+catalogue and AOS Update. Live saves go to a RAM-backed data volume and
+disappear on shutdown. Use `python aos/run.py --installed` for a combined
+EFI/data disk with persistent files. `python aos/install.py` refreshes that image while preserving
 its data partition. `python aos/run.py --folder` retains a virtual EFI folder
 path for development, and `--skip-build` uses existing binaries.
+
+## AOS Setup
+
+`python aos/run.py --with-disk` boots the live ISO with a blank 64 MB disk,
+`aos/out/target-disk.img`, attached. Open Start and choose **Install AOS**
+(or search "setup"). Setup is full-screen and modelled on Windows Setup:
+language, Install now, license terms (Space ticks the box), drive selection,
+then "Installing AOS" with five steps and a restart countdown. It writes an
+MBR, a FAT16 EFI partition holding the loader and the FAT12 data volume,
+writing the partition table last. Boot the result on its own with
+`python aos/run.py --boot-disk`. Install AOS only appears in a live session.
+
+## AOS Update
+
+Start → **Update** checks for a newer AOS. AOS has no network stack, so the
+host bridge (`aos/store.py`) fetches `updates/manifest.json` and the files
+it lists from `TerminalDev-1/AOS` on GitHub, verifies their SHA-256, and
+streams them over COM2. AOS writes them to the data volume; after a restart
+the loader boots `KERNEL.ELF` from that volume when its version is newer than
+the kernel built into the loader. To publish a release, bump `version` in
+`aos/kernel/Cargo.toml`, run `python aos/build.py` and
+`python aos/publish_update.py`, then commit and push `updates/`. Set
+`AOS_UPDATE_SOURCE` to a folder or URL to test against another feed. Updates
+installed in a live session are lost on restart; install AOS to keep them.
+
+## Input
 
 The QEMU launcher enables an absolute pointer: the AOS cursor follows the
 Windows pointer when it enters the guest display, without clicking to capture

@@ -81,23 +81,36 @@ def media_args(code, vars_image, data_image=None, boot_image=None, integrated=Fa
     return args
 
 
+def target_disk(size=64 * 1024 * 1024):
+    """A raw disk image for AOS Setup to install onto, created blank once."""
+    path = OUT / "target-disk.img"
+    if not path.exists():
+        with open(path, "wb") as disk:
+            disk.truncate(size)
+    return path
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--skip-build", action="store_true")
     parser.add_argument("--store", action="store_true",
-                        help="serve native AIS64 apps over the second serial port")
+                        help="(kept for compatibility; the COM2 bridge always runs)")
+    parser.add_argument("--with-disk", action="store_true",
+                        help="attach out/target-disk.img (blank, 64 MB) for AOS Setup")
     boot_mode = parser.add_mutually_exclusive_group()
     boot_mode.add_argument("--installed", action="store_true",
                            help="boot the writable installed disk image")
     boot_mode.add_argument("--iso", action="store_true",
                            help="boot the read-only ISO with a temporary RAM data disk")
+    boot_mode.add_argument("--boot-disk", action="store_true",
+                           help="boot out/target-disk.img that AOS Setup installed")
     boot_mode.add_argument("--folder", action="store_true",
                            help="use QEMU's virtual EFI folder for development")
     args = parser.parse_args()
-    args.iso = args.iso or (not args.installed and not args.folder)
+    args.iso = args.iso or not (args.installed or args.folder or args.boot_disk)
     code, vars_image = prepare(build=not args.skip_build)
     serial = OUT / "serial.log"
-    cmd = [find_qemu(), "-machine", "pc", "-cpu", "qemu64", "-m", "256",
+    cmd = [find_qemu(), "-machine", "pc,vmport=on", "-cpu", "qemu64", "-m", "256",
            "-vga", "std", "-net", "none", "-boot", "d" if args.iso else "c",
            "-display", "gtk,zoom-to-fit=on"]
     boot_image = None
@@ -116,13 +129,19 @@ def main():
         cmd += ["-drive", f"if=pflash,unit=0,format=raw,readonly=on,file={code.as_posix()}",
                 "-drive", f"if=pflash,unit=1,format=raw,file={vars_image.as_posix()}",
                 "-cdrom", str(iso_path)]
+        if args.with_disk:
+            cmd += ["-drive", f"if=ide,index=0,format=raw,file={target_disk().as_posix()}"]
+    elif args.boot_disk:
+        cmd += ["-drive", f"if=pflash,unit=0,format=raw,readonly=on,file={code.as_posix()}",
+                "-drive", f"if=pflash,unit=1,format=raw,file={vars_image.as_posix()}",
+                "-drive", f"if=ide,index=0,format=raw,file={target_disk().as_posix()}"]
     else:
         cmd += media_args(code, vars_image, boot_image=boot_image,
                           integrated=args.installed)
     cmd += ["-serial", f"file:{serial.as_posix()}"]
-    if args.store:
-        cmd += ["-serial", f"tcp:127.0.0.1:{STORE_PORT},server=on,wait=off"]
-        threading.Thread(target=serve_store, daemon=True).start()
+    # COM2 bridge: Store catalogue plus AOS Update from GitHub.
+    cmd += ["-serial", f"tcp:127.0.0.1:{STORE_PORT},server=on,wait=off"]
+    threading.Thread(target=serve_store, kwargs={"wait": 60}, daemon=True).start()
     print(f"[aos] booting UEFI image; serial log: {serial}", flush=True)
     subprocess.call(cmd)
 

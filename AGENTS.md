@@ -7,7 +7,11 @@ current system as DOS or claim that it runs old 8086 `.AIS` binaries.
 The source lives in `aos/`. The UEFI loader embeds a native FAT12 seed, exits
 boot services and starts the freestanding Rust kernel. The kernel draws its
 desktop to the UEFI graphics framebuffer, handles timer, keyboard and mouse
-input, and offers Files, Notes, Write, Terminal, Programs and Store. Versioned
+input, and offers Files, Notes, Write, Terminal, Programs, Store, Update and
+(in the live ISO) the full-screen AOS Setup installer. The loader shows a neon
+rainbow boot logo with a spinner and boots a newer `KERNEL.ELF` installed by
+AOS Update from the data volume; updates come from `updates/` in this
+repository through the host bridge in `aos/store.py`. Versioned
 x86-64 `.AIS` applications run in ring 3; see `docs/AIS-PROGRAMMING.md` for the
 actual format and small syscall interface. The system has been tested in QEMU
 with EDK2, not on real hardware.
@@ -18,13 +22,18 @@ with EDK2, not on real hardware.
    run `python aos/build.py`. This creates the FAT12 seed, compiles the kernel
    and UEFI loader, and writes `aos/out/aos.iso`. A direct `cargo build` checks
    only a component and does not finish a system build.
-2. Run `python aos/test.py` and `python aos/test_iso.py` before calling a build
-   working. The first boots an installed disk in QEMU; the second boots the ISO
-   without a writable disk and checks the live RAM volume, taskbar, Start menu,
-   window controls, cursor and full-screen boot logo.
-3. Use `python aos/run.py` to boot the ISO interactively. Add `--store` to run
-   the host-side native application catalogue or `--installed` for persistent
-   disk data. Update the docs when behavior changes.
+2. Run `python aos/test.py`, `python aos/test_iso.py`, `python aos/test_setup.py`
+   and `python aos/test_update.py` before calling a build working. The first
+   boots an installed disk in QEMU; the second boots the ISO without a writable
+   disk and checks the live RAM volume, taskbar, Start menu, window controls,
+   cursor and neon boot logo; the third installs AOS onto a blank disk with
+   AOS Setup and boots it; the fourth delivers a newer kernel with AOS Update.
+   To ship an update, bump the kernel version, build, run
+   `python aos/publish_update.py` and commit `updates/`.
+3. Use `python aos/run.py` to boot the ISO interactively (the COM2 bridge for
+   Store and Update always runs). Add `--installed` for persistent disk data,
+   `--with-disk` to give AOS Setup a blank disk, or `--boot-disk` to boot the
+   disk Setup installed. Update the docs when behavior changes.
 
 AOS is an independently developed operating system with its own architecture,
 identity and development direction. The owner has authorized breaking changes

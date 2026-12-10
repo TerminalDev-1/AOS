@@ -5,8 +5,18 @@ It has a freestanding Rust kernel and a full-colour desktop with AOS's own
 purple/blue wallpaper, rounded light windows, an application taskbar and a
 searchable Start menu. It supports keyboard and mouse input, a FAT12
 filesystem, Files, Notes, Write,
-Terminal, Programs and a small serial-backed Store. Native `.AIS` applications
-use a versioned x86-64 format and run in ring 3.
+Terminal, Programs, a small serial-backed Store, AOS Update and the AOS Setup
+installer. Native `.AIS` applications use a versioned x86-64 format and run in
+ring 3.
+
+AOS boots with a neon logo: a silver AOS wordmark glistens with two rainbow
+sweeps, then melts into a drifting neon rainbow while a ring of dots spins
+below it. **AOS Setup** (Start → Install AOS, in the live ISO) is a
+full-screen installer in the style of Windows Setup that partitions a blank
+disk and installs AOS onto it. **AOS Update** checks this repository for a
+newer release and installs it without rebuilding the ISO.
+
+[Boot logo](docs/aos-boot.png) · [AOS Setup](docs/aos-setup.png) · [AOS Update](docs/aos-update.png)
 
 ![AOS desktop](docs/aos-desktop.png)
 
@@ -27,7 +37,9 @@ python -m pip install -r aos/requirements-iso.txt
 python aos/build.py
 python aos/test.py
 python aos/test_iso.py
-python aos/run.py --store
+python aos/test_setup.py
+python aos/test_update.py
+python aos/run.py
 ```
 
 The build produces `aos/out/aos.iso`. See
@@ -36,7 +48,8 @@ for implementation details, and [AIS programming](docs/AIS-PROGRAMMING.md)
 for native applications.
 
 AOS is tested in QEMU with EDK2 firmware. Real hardware is untested. Its
-desktop still uses a software framebuffer renderer, and its application ABI is
-small and experimental.
+desktop still uses a software renderer, and its application ABI is small and
+experimental. AOS has no network stack: AOS Update reaches GitHub through a
+host-side bridge on the second serial port, which `run.py` starts.
 
 The code is distributed under the terms in [LICENSE](LICENSE).

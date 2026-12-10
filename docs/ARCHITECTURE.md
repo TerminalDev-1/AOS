@@ -11,7 +11,17 @@ mouse, serial ports and IDE storage. The desktop is drawn in software into a
 The kernel source is split by responsibility: `main.rs` holds the entry
 point, interrupts, input, compositor and shell; `gfx.rs` draws text and
 shapes; `storage.rs` contains ATA PIO and FAT12; `io.rs` wraps port I/O,
-the PS/2 controller and the serial port; `user.rs` runs ring-3 AIS64 code.
+the PS/2 controller and the serial port; `user.rs` runs ring-3 AIS64 code;
+`setup.rs` is the AOS Setup installer and `update.rs` is AOS Update.
+
+The loader plays the boot animation through GOP blits: a box-blurred copy of
+the logo mask gives the neon glow, a diagonal rainbow band gives the two
+glisten sweeps, and a five-dot spinner eases round a ring underneath. It then
+looks for `\KERNEL.ELF` on every FAT volume the firmware mounts and boots it
+instead of its built-in kernel when the version embedded in it
+(`AOS-KERNEL-VERSION:x.y.z`) is newer. Boot protocol version 3 also hands the
+kernel the loader's own `BOOTX64.EFI` file and a pristine copy of the FAT12
+seed, which AOS Setup writes to the target disk.
 
 The live ISO contains a UEFI El Torito boot volume and the seed data volume.
 When no IDE data disk is attached, the kernel uses a writable RAM copy of the
