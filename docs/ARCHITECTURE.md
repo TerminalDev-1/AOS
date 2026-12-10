@@ -5,8 +5,13 @@ the kernel ELF and clean FAT12 data seed, obtains the GOP framebuffer, exits
 boot services and passes a versioned boot structure to the kernel. The kernel
 in `aos/kernel/src/` installs its own page tables and runs independently of
 UEFI boot services. It drives the framebuffer, PIT timer, PS/2 keyboard and
-mouse, serial ports and IDE storage. The desktop is currently drawn in
-software directly into the framebuffer.
+mouse, serial ports and IDE storage. The desktop is drawn in software into a
+32-bit RAM backbuffer and copied to the framebuffer in dirty rectangles.
+
+The kernel source is split by responsibility: `main.rs` holds the entry
+point, interrupts, input, compositor and shell; `gfx.rs` draws text and
+shapes; `storage.rs` contains ATA PIO and FAT12; `io.rs` wraps port I/O,
+the PS/2 controller and the serial port; `user.rs` runs ring-3 AIS64 code.
 
 The live ISO contains a UEFI El Torito boot volume and the seed data volume.
 When no IDE data disk is attached, the kernel uses a writable RAM copy of the

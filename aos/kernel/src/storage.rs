@@ -1,0 +1,400 @@
+//! ATA PIO sector access and the FAT12 volume used for files and AIS programs.
+
+use super::*;
+
+#[derive(Clone, Copy)]
+pub(crate) struct RootInfo {
+    pub(crate) fat_lba: u32,
+    pub(crate) fat_size: u32,
+    pub(crate) fat_count: u32,
+    pub(crate) lba: u32,
+    pub(crate) sectors: u32,
+    pub(crate) data_lba: u32,
+    pub(crate) volume_end_lba: u32,
+    pub(crate) sectors_per_cluster: u32,
+    pub(crate) entries: usize,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct FileEntry {
+    pub(crate) name: [u8; 11],
+    pub(crate) attributes: u8,
+    pub(crate) first_cluster: u16,
+    pub(crate) size: u32,
+}
+
+pub(crate) const AIS64_MAGIC: &[u8; 8] = b"AIS64\0\x01\0";
+
+pub(crate) fn run_ais64(root: RootInfo, file: FileEntry, runtime: Option<&mut user::Runtime>,
+             output: &mut [u8; 256]) -> Option<usize> {
+    if file.size < 17 || file.size > 4096 { return None; }
+    let mut image = [0u8; 4096];
+    let count = read_file(root, file, &mut image);
+    if count != file.size as usize || &image[..8] != AIS64_MAGIC { return None; }
+    let length = u32::from_le_bytes(image[8..12].try_into().ok()?) as usize;
+    let entry = u32::from_le_bytes(image[12..16].try_into().ok()?) as usize;
+    if length == 0 || length > count - 16 || entry >= length { return None; }
+    runtime?.run(&image[16..16 + length], entry, output)
+}
+
+pub(crate) fn inw(port: u16) -> u16 {
+    let value: u16;
+    unsafe { asm!("in ax, dx", in("dx") port, out("ax") value) }
+    value
+}
+
+pub(crate) fn outw(port: u16, value: u16) {
+    unsafe { asm!("out dx, ax", in("dx") port, in("ax") value) }
+}
+
+pub(crate) fn ata_read_sector(lba: u32, buffer: &mut [u8; 512]) -> bool {
+    if USE_RAM_DISK.load(Ordering::Relaxed) {
+        let offset = lba as usize * 512;
+        let pointer = RAM_DISK_PTR.load(Ordering::Relaxed);
+        if pointer == 0 || offset + 512 > RAM_DISK_SIZE.load(Ordering::Relaxed) {
+            return false;
+        }
+        unsafe { core::ptr::copy_nonoverlapping((pointer + offset) as *const u8,
+                                                buffer.as_mut_ptr(), 512); }
+        return true;
+    }
+    ata_read_sector_raw(lba, buffer)
+}
+
+pub(crate) fn ata_read_sector_raw(lba: u32, buffer: &mut [u8; 512]) -> bool {
+    if lba > 0x0fff_ffff {
+        return false;
+    }
+    outb(0x1f6, 0xe0 | ((lba >> 24) as u8 & 0x0f));
+    outb(0x1f2, 1);
+    outb(0x1f3, lba as u8);
+    outb(0x1f4, (lba >> 8) as u8);
+    outb(0x1f5, (lba >> 16) as u8);
+    outb(0x1f7, 0x20);
+    let mut ready = false;
+    for _ in 0..1_000_000 {
+        let status = inb(0x1f7);
+        if status & 0x21 != 0 {
+            return false;
+        }
+        if status & 0x88 == 0x08 {
+            ready = true;
+            break;
+        }
+    }
+    if !ready {
+        return false;
+    }
+    for i in 0..256 {
+        let word = inw(0x1f0);
+        buffer[2 * i] = word as u8;
+        buffer[2 * i + 1] = (word >> 8) as u8;
+    }
+    true
+}
+
+pub(crate) fn ata_write_sector(lba: u32, buffer: &[u8; 512]) -> bool {
+    if USE_RAM_DISK.load(Ordering::Relaxed) {
+        let offset = lba as usize * 512;
+        let pointer = RAM_DISK_PTR.load(Ordering::Relaxed);
+        if pointer == 0 || offset + 512 > RAM_DISK_SIZE.load(Ordering::Relaxed) {
+            return false;
+        }
+        unsafe { core::ptr::copy_nonoverlapping(buffer.as_ptr(),
+                                                (pointer + offset) as *mut u8, 512); }
+        return true;
+    }
+    ata_write_sector_raw(lba, buffer)
+}
+
+pub(crate) fn ata_write_sector_raw(lba: u32, buffer: &[u8; 512]) -> bool {
+    if lba > 0x0fff_ffff { return false; }
+    outb(0x1f6, 0xe0 | ((lba >> 24) as u8 & 0x0f));
+    outb(0x1f2, 1);
+    outb(0x1f3, lba as u8);
+    outb(0x1f4, (lba >> 8) as u8);
+    outb(0x1f5, (lba >> 16) as u8);
+    outb(0x1f7, 0x30);
+    let mut ready = false;
+    for _ in 0..1_000_000 {
+        let status = inb(0x1f7);
+        if status & 0x21 != 0 { return false; }
+        if status & 0x88 == 0x08 { ready = true; break; }
+    }
+    if !ready { return false; }
+    for i in 0..256 {
+        outw(0x1f0, u16::from_le_bytes([buffer[2 * i], buffer[2 * i + 1]]));
+    }
+    outb(0x1f7, 0xe7);                 // flush ATA write cache
+    for _ in 0..1_000_000 {
+        let status = inb(0x1f7);
+        if status & 0x80 == 0 { return status & 0x21 == 0; }
+    }
+    false
+}
+
+pub(crate) fn read_root_info() -> Option<RootInfo> {
+    let mut boot = [0u8; 512];
+    if !ata_read_sector(0, &mut boot) || boot[510] != 0x55 || boot[511] != 0xaa {
+        return None;
+    }
+    let mut volume_lba = 0u32;
+    if u16::from_le_bytes([boot[11], boot[12]]) != 512 {
+        for slot in 0..4 {
+            let at = 446 + slot * 16;
+            if boot[at + 4] == 0x01 {
+                volume_lba = u32::from_le_bytes(
+                    [boot[at + 8], boot[at + 9], boot[at + 10], boot[at + 11]]);
+                break;
+            }
+        }
+        if volume_lba == 0 || !ata_read_sector(volume_lba, &mut boot) { return None; }
+    }
+    let sector_size = u16::from_le_bytes([boot[11], boot[12]]);
+    if sector_size != 512 || boot[16] == 0 {
+        return None;
+    }
+    let reserved = u16::from_le_bytes([boot[14], boot[15]]) as u32;
+    let fat_size = u16::from_le_bytes([boot[22], boot[23]]) as u32;
+    let entries = u16::from_le_bytes([boot[17], boot[18]]) as u32;
+    let root_lba = volume_lba + reserved + boot[16] as u32 * fat_size;
+    let root_sectors = (entries * 32).div_ceil(512);
+    let total_sectors = u16::from_le_bytes([boot[19], boot[20]]) as u32;
+    let mut count = 0usize;
+    for sector in 0..root_sectors {
+        let mut data = [0u8; 512];
+        if !ata_read_sector(root_lba + sector, &mut data) {
+            return None;
+        }
+        for slot in 0..16 {
+            let entry = &data[slot * 32..slot * 32 + 32];
+            if entry[0] == 0 { break; }
+            if entry[0] != 0xe5 && entry[11] != 0x0f && entry[11] & 0x08 == 0 {
+                count += 1;
+            }
+        }
+    }
+    Some(RootInfo {
+        fat_lba: volume_lba + reserved,
+        fat_size,
+        fat_count: boot[16] as u32,
+        lba: root_lba,
+        sectors: root_sectors,
+        data_lba: root_lba + root_sectors,
+        volume_end_lba: volume_lba + total_sectors,
+        sectors_per_cluster: boot[13] as u32,
+        entries: count,
+    })
+}
+
+pub(crate) fn file_at(root: RootInfo, wanted: usize) -> Option<FileEntry> {
+    let mut index = 0usize;
+    for sector in 0..root.sectors {
+        let mut data = [0u8; 512];
+        if !ata_read_sector(root.lba + sector, &mut data) { return None; }
+        for slot in 0..16 {
+            let entry = &data[slot * 32..slot * 32 + 32];
+            if entry[0] == 0 { return None; }
+            if entry[0] == 0xe5 || entry[11] == 0x0f || entry[11] & 0x08 != 0 { continue; }
+            if index == wanted {
+                let mut name = [0u8; 11];
+                name.copy_from_slice(&entry[..11]);
+                return Some(FileEntry {
+                    name,
+                    attributes: entry[11],
+                    first_cluster: u16::from_le_bytes([entry[26], entry[27]]),
+                    size: u32::from_le_bytes([entry[28], entry[29], entry[30], entry[31]]),
+                });
+            }
+            index += 1;
+        }
+    }
+    None
+}
+
+pub(crate) fn file_at_directory(root: RootInfo, directory: u16, wanted: usize) -> Option<FileEntry> {
+    if directory == 0 { return file_at(root, wanted); }
+    let mut cluster = directory;
+    let mut index = 0usize;
+    let limit = (root.volume_end_lba - root.data_lba) / root.sectors_per_cluster;
+    for _ in 0..limit {
+        if !(2..0xff8).contains(&cluster) { return None; }
+        for sector in 0..root.sectors_per_cluster {
+            let mut data = [0u8; 512];
+            let lba = root.data_lba + (cluster as u32 - 2) * root.sectors_per_cluster + sector;
+            if !ata_read_sector(lba, &mut data) { return None; }
+            for slot in 0..16 {
+                let entry = &data[slot * 32..slot * 32 + 32];
+                if entry[0] == 0 { return None; }
+                if entry[0] == b'.' || entry[0] == 0xe5 ||
+                    entry[11] == 0x0f || entry[11] & 0x08 != 0 { continue; }
+                if index == wanted {
+                    let mut name = [0u8; 11];
+                    name.copy_from_slice(&entry[..11]);
+                    return Some(FileEntry {
+                        name,
+                        attributes: entry[11],
+                        first_cluster: u16::from_le_bytes([entry[26], entry[27]]),
+                        size: u32::from_le_bytes([entry[28], entry[29], entry[30], entry[31]]),
+                    });
+                }
+                index += 1;
+            }
+        }
+        cluster = fat12_next(root, cluster)?;
+    }
+    None
+}
+
+pub(crate) fn directory_count(root: RootInfo, directory: u16) -> usize {
+    if directory == 0 { return root.entries; }
+    let mut count = 0usize;
+    while file_at_directory(root, directory, count).is_some() { count += 1; }
+    count
+}
+
+pub(crate) fn find_file(root: RootInfo, name: &[u8; 11]) -> Option<FileEntry> {
+    for index in 0..root.entries {
+        let file = file_at(root, index)?;
+        if &file.name == name { return Some(file); }
+    }
+    None
+}
+
+pub(crate) fn native_program_at(root: RootInfo, wanted: usize) -> Option<FileEntry> {
+    let mut found = 0usize;
+    for index in 0..root.entries {
+        let file = file_at(root, index)?;
+        if &file.name[8..11] != b"AIS" || file.size < 17 || file.size > 4096 {
+            continue;
+        }
+        let mut header = [0u8; 8];
+        if read_file(root, file, &mut header) != 8 || &header != AIS64_MAGIC {
+            continue;
+        }
+        if found == wanted { return Some(file); }
+        found += 1;
+    }
+    None
+}
+
+pub(crate) fn native_program_count(root: RootInfo) -> usize {
+    let mut count = 0;
+    while native_program_at(root, count).is_some() { count += 1; }
+    count
+}
+
+pub(crate) fn fat12_next(root: RootInfo, cluster: u16) -> Option<u16> {
+    let offset = cluster as u32 * 3 / 2;
+    let mut data = [0u8; 512];
+    if !ata_read_sector(root.fat_lba + offset / 512, &mut data) { return None; }
+    let pos = (offset % 512) as usize;
+    let low = data[pos];
+    let high = if pos == 511 {
+        if !ata_read_sector(root.fat_lba + offset / 512 + 1, &mut data) { return None; }
+        data[0]
+    } else { data[pos + 1] };
+    let pair = u16::from_le_bytes([low, high]);
+    Some(if cluster & 1 == 0 { pair & 0x0fff } else { pair >> 4 })
+}
+
+pub(crate) fn read_file(root: RootInfo, file: FileEntry, output: &mut [u8]) -> usize {
+    let mut cluster = file.first_cluster;
+    let mut total = 0usize;
+    let limit = (file.size as usize).min(output.len());
+    while total < limit && (2..0xff8).contains(&cluster) {
+        for sector in 0..root.sectors_per_cluster {
+            if total >= limit { break; }
+            let mut data = [0u8; 512];
+            let lba = root.data_lba + (cluster as u32 - 2) * root.sectors_per_cluster + sector;
+            if !ata_read_sector(lba, &mut data) { return total; }
+            let n = (limit - total).min(512);
+            output[total..total + n].copy_from_slice(&data[..n]);
+            total += n;
+        }
+        cluster = match fat12_next(root, cluster) { Some(next) => next, None => break };
+    }
+    total
+}
+
+pub(crate) fn fat12_set(root: RootInfo, cluster: u16, value: u16) -> bool {
+    let offset = cluster as u32 * 3 / 2;
+    let sector = offset / 512;
+    let pos = (offset % 512) as usize;
+    for copy in 0..root.fat_count {
+        let lba = root.fat_lba + copy * root.fat_size + sector;
+        let mut data = [0u8; 512];
+        if !ata_read_sector(lba, &mut data) { return false; }
+        let mut next = [0u8; 512];
+        if pos == 511 && !ata_read_sector(lba + 1, &mut next) { return false; }
+        let high = if pos == 511 { next[0] } else { data[pos + 1] };
+        if cluster & 1 == 0 {
+            data[pos] = value as u8;
+            let updated = (high & 0xf0) | ((value >> 8) as u8 & 0x0f);
+            if pos == 511 { next[0] = updated; } else { data[pos + 1] = updated; }
+        } else {
+            data[pos] = (data[pos] & 0x0f) | ((value << 4) as u8 & 0xf0);
+            if pos == 511 { next[0] = (value >> 4) as u8; }
+            else { data[pos + 1] = (value >> 4) as u8; }
+        }
+        if !ata_write_sector(lba, &data) { return false; }
+        if pos == 511 && !ata_write_sector(lba + 1, &next) { return false; }
+    }
+    true
+}
+
+pub(crate) fn save_text(root: RootInfo, name: &[u8; 11], content: &[u8]) -> bool {
+    if content.len() > 4096 || root.sectors_per_cluster != 1 { return false; }
+    let existing = find_file(root, name);
+    let required = content.len().max(1).div_ceil(512);
+    let clusters = (root.volume_end_lba - root.data_lba) / root.sectors_per_cluster;
+    let mut chain = [0u16; 8];
+    let mut allocated = 0usize;
+    for candidate in 2..clusters + 2 {
+        if allocated == required { break; }
+        if fat12_next(root, candidate as u16) == Some(0) {
+            chain[allocated] = candidate as u16;
+            allocated += 1;
+        }
+    }
+    if allocated != required { return false; }
+    for index in 0..required {
+        let mut data = [0u8; 512];
+        let start = index * 512;
+        let end = content.len().min(start + 512);
+        if end > start { data[..end - start].copy_from_slice(&content[start..end]); }
+        let lba = root.data_lba + (chain[index] as u32 - 2) * root.sectors_per_cluster;
+        if !ata_write_sector(lba, &data) { return false; }
+    }
+    for index in 0..required {
+        let next = if index + 1 == required { 0x0fff } else { chain[index + 1] };
+        if !fat12_set(root, chain[index], next) { return false; }
+    }
+    for sector in 0..root.sectors {
+        let lba = root.lba + sector;
+        let mut directory = [0u8; 512];
+        if !ata_read_sector(lba, &mut directory) { return false; }
+        for slot in 0..16 {
+            let at = slot * 32;
+            let entry = &mut directory[at..at + 32];
+            if &entry[..11] == name || (existing.is_none() && (entry[0] == 0 || entry[0] == 0xe5)) {
+                entry[..11].copy_from_slice(name);
+                entry[11] = 0x20;
+                entry[26..28].copy_from_slice(&chain[0].to_le_bytes());
+                entry[28..32].copy_from_slice(&(content.len() as u32).to_le_bytes());
+                if !ata_write_sector(lba, &directory) { return false; }
+                if let Some(old) = existing {
+                    let mut current = old.first_cluster;
+                    for _ in 0..clusters {
+                        if !(2..0xff8).contains(&current) { break; }
+                        let next = fat12_next(root, current).unwrap_or(0x0fff);
+                        if !fat12_set(root, current, 0) { return false; }
+                        current = next;
+                    }
+                }
+                return true;
+            }
+        }
+    }
+    false
+}

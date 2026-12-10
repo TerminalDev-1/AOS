@@ -8,6 +8,8 @@ import threading
 import time
 from pathlib import Path
 
+from PIL import Image, ImageChops
+
 from run import OUT, ROOT, find_qemu, media_args, prepare
 from apps import MAGIC, install_binary, install_demo_folder, install_hello
 from install import DATA_PARTITION_START, build_boot_image
@@ -42,6 +44,7 @@ def main():
     os.environ["QEMU"] = find_qemu()
     store_port = free_port()
     extra = media_args(code, vars_image, boot_image=boot_image, integrated=True) + [
+        "-machine", "pc,vmport=off",  # Exercise the relative PS/2 fallback.
         "-serial", f"file:{serial.as_posix()}",
         "-serial", f"tcp:127.0.0.1:{store_port},server=on,wait=off",
     ]
@@ -66,6 +69,19 @@ def main():
         assert b"PS/2 mouse enabled" in serial.read_bytes(), \
             "kernel did not enable mouse input"
         m.screenshot(str(OUT / "files-preview.png"))
+        m.qmp("input-send-event", events=[{"type": "rel", "data": {
+            "axis": "x", "value": 200}}])
+        time.sleep(.2)
+        m.screenshot(str(OUT / "ps2-large-movement.png"))
+        with Image.open(OUT / "files-preview.png") as baseline, \
+             Image.open(OUT / "ps2-large-movement.png") as moved:
+            w, h = baseline.size
+            box = (w // 2 + 200, h // 2, w // 2 + 224, h // 2 + 30)
+            assert ImageChops.difference(baseline.crop(box), moved.crop(box)).getbbox(), \
+                "large positive PS/2 movement wrapped in the wrong direction"
+        m.qmp("input-send-event", events=[{"type": "rel", "data": {
+            "axis": "x", "value": -200}}])
+        time.sleep(.2)
         for _ in range(folder_index):
             m.key("down")
         m.key("ret")
@@ -124,6 +140,10 @@ def main():
         time.sleep(.3)
         assert b"AOS terminal command: dir" in serial.read_bytes(), \
             "kernel terminal did not accept a command"
+        m.type("neofetch")
+        m.key("ret")
+        time.sleep(.3)
+        m.screenshot(str(OUT / "linux-terminal-preview.png"))
         m.key("right")
         m.key("right")
         m.key("ret")
@@ -131,8 +151,9 @@ def main():
         time.sleep(.3)
         assert b"AIS64 program executed: Hello from AOS!" in serial.read_bytes(), \
             "native 64-bit AIS demo did not run"
-        m.key("right")
-        m.key("right")
+        m.key("left")
+        m.key("left")
+        m.key("left")
         m.key("ret")
         m.type("abc")
         m.key("left")

@@ -26,13 +26,15 @@ with EDK2, not on real hardware.
    the host-side native application catalogue or `--installed` for persistent
    disk data. Update the docs when behavior changes.
 
-The owner designated this as an experimental copy and authorized breaking
-changes. Keep claims tied to source or tests. Do not push to any published
-repository without a request.
+AOS is an independently developed operating system with its own architecture,
+identity and development direction. The owner has authorized breaking changes
+as needed for its development. Keep claims tied to source or tests. Do not push
+to any published repository without a request.
 
-The public AOS repository is `TerminalDev-1/AOS`. Its Git remote is `origin`;
-the original WinKit repository is retained as `upstream`. Publish AOS work to
-the AOS repository rather than the historical WinKit project.
+The public AOS repository is `TerminalDev-1/AOS`, with `origin` as its only
+Git remote. Keep development and publishing focused on the AOS project.
+The Desktop workspace is `C:\Users\gamer\Desktop\AOS`, with this repository
+inside `C:\Users\gamer\Desktop\AOS\AOS`.
 
 The current direction is to keep Rust and AOS's own visual identity: a smooth
 purple/blue wallpaper, rounded light windows, an AOS-branded Start menu and a

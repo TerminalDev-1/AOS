@@ -29,6 +29,11 @@ persistent files. `python aos/install.py` refreshes that image while preserving
 its data partition. `python aos/run.py --folder` retains a virtual EFI folder
 path for development, and `--skip-build` uses existing binaries.
 
+The QEMU launcher enables an absolute pointer: the AOS cursor follows the
+Windows pointer when it enters the guest display, without clicking to capture
+the mouse. PS/2 relative input remains available when the virtual pointer is
+absent. In a manually captured QEMU window, Ctrl+Alt+G releases input.
+
 On systems with nonstandard locations, set `QEMU_X64`, `AOS_UEFI_CODE` and
 `AOS_UEFI_VARS`. These are paths to QEMU and its EDK2 code and variable images.
 
@@ -36,9 +41,11 @@ The full-width bottom taskbar contains a Start button, app search, pinned
 application buttons and an RTC clock/date. Use the Windows key, Ctrl+Esc,
 the Start button or the search field to open Start. Type an application name
 to filter the list, use Up/Down and Enter to launch it, or click an app or
-pinned tile. Esc or an outside click dismisses Start. Its Power entry opens
-the shutdown confirmation; Enter confirms it. The shell keeps AOS's rounded
-light panels, smooth purple/blue wallpaper and red AOS branding.
+one of the six pinned tiles. Esc or an outside click dismisses Start. Its
+Power entry opens a menu with Shut Down and Restart. The top bar shows the AOS
+wordmark, the active app and the keyboard shortcuts. The shell keeps AOS's
+rounded light panels and smooth purple/blue wallpaper. Start uses a black A emblem
+with electric blue lightning and a matching emblem in the menu header.
 
 Use Left/Right to select a taskbar app and Enter to open it. Clicking its
 active taskbar button minimizes the window; clicking again restores it.

@@ -31,6 +31,7 @@ def main():
     serial.unlink(missing_ok=True)
     os.environ["QEMU"] = find_qemu()
     extra = [
+        "-machine", "pc,vmport=on",
         "-drive", f"if=pflash,unit=0,format=raw,readonly=on,file={code.as_posix()}",
         "-drive", f"if=pflash,unit=1,format=raw,file={vars_image.as_posix()}",
         "-cdrom", str(iso),
@@ -62,6 +63,11 @@ def main():
             "ISO boot did not select RAM-backed data"
         assert b"AOS FAT12 volume found in RAM" in serial.read_bytes(), \
             "ISO boot did not mount its data image"
+        deadline = time.time() + 3
+        while b"QEMU absolute mouse enabled" not in serial.read_bytes() and time.time() < deadline:
+            time.sleep(.05)
+        assert b"QEMU absolute mouse enabled" in serial.read_bytes(), \
+            "QEMU absolute pointer integration did not initialize"
         machine.screenshot(str(OUT / "iso-preview.png"))
         time.sleep(2)
         machine.screenshot(str(OUT / "iso-preview-stable.png"))
@@ -70,10 +76,31 @@ def main():
             width, height = first.size
             taskbar_box = (0, height - 56, width - 180, height)
             idle_taskbar = first.crop(taskbar_box).tobytes()
+            ink = first.convert("RGB").crop((8, height - 48, 48, height - 8)).tobytes()
+            emblem = list(zip(ink[0::3], ink[1::3], ink[2::3]))
+            assert any(max(pixel) < 50 for pixel in emblem), "Start emblem has no black A"
+            assert any(b > 180 and b > r + 80 for r, g, b in emblem), \
+                "Start emblem has no blue lightning"
+            assert not any(r > 150 and g < 100 and b < 110 for r, g, b in emblem), \
+                "Start still contains its red wordmark"
+            top = first.convert("RGB").crop((0, 0, 220, 44)).tobytes()
+            assert not any(r > 150 and g < 100 and b < 110
+                           for r, g, b in zip(top[0::3], top[1::3], top[2::3])), \
+                "top bar still shows a red AOS wordmark"
             assert idle_taskbar == stable.crop(taskbar_box).tobytes(), \
                 "idle taskbar changed between frames"
-        machine.qmp("input-send-event", events=[{"type": "rel", "data": {
-            "axis": "x", "value": 80}}])
+        def move(x, y):
+            machine.qmp("input-send-event", events=[{"type": "abs", "data": {
+                "axis": axis, "value": (target * 32768 + size - 1) // size}}
+                for axis, target, size in (("x", x, width), ("y", y, height))])
+
+        def wait_log(message, count=1):
+            deadline = time.time() + 5
+            while serial.read_bytes().count(message) < count and time.time() < deadline:
+                time.sleep(.1)
+            assert serial.read_bytes().count(message) >= count, message.decode()
+
+        move(width // 2 + 80, height // 2)
         time.sleep(.2)
         machine.screenshot(str(OUT / "iso-cursor-moved.png"))
         with Image.open(OUT / "iso-cursor-moved.png") as moved:
@@ -104,22 +131,27 @@ def main():
         time.sleep(.5)
         assert b"AOS Notes saved to FAT12" in serial.read_bytes(), \
             "ISO live session could not write to RAM disk"
-        cursor_x, cursor_y = width // 2 + 80, height // 2
+        move(width - 1, height - 1)
+        time.sleep(.1)
+        machine.screenshot(str(OUT / "iso-pointer-baseline.png"))
+        # Re-enter at arbitrary coordinates after crossing every screen edge.
+        for x, y in ((0, 0), (width - 1, 0), (width - 1, height - 1),
+                     (0, height - 1), (width - 30, 0), (0, height - 40),
+                     (width // 2 + 80, height // 2)):
+            move(x, y)
+            time.sleep(.08)
+            machine.screenshot(str(OUT / "iso-pointer-edge.png"))
+            with Image.open(OUT / "iso-pointer-baseline.png") as baseline, \
+                 Image.open(OUT / "iso-pointer-edge.png") as current:
+                box = (x, y, min(x + 24, width), min(y + 30, height))
+                # At the last pixel the arrow lies outside the framebuffer.
+                if x + 4 < width and y + 8 < height:
+                    assert ImageChops.difference(baseline.crop(box), current.crop(box)).getbbox(), \
+                        "absolute cursor did not follow the pointer after crossing an edge"
 
         def click(x, y):
-            nonlocal cursor_x, cursor_y
-            for axis, target in (("x", x), ("y", y)):
-                current = cursor_x if axis == "x" else cursor_y
-                while current != target:
-                    step = max(-80, min(80, target - current))
-                    machine.qmp("input-send-event", events=[{"type": "rel", "data": {
-                        "axis": axis, "value": step}}])
-                    current += step
-                    time.sleep(.04)
-                if axis == "x":
-                    cursor_x = current
-                else:
-                    cursor_y = current
+            move(x, y)
+            time.sleep(.08)
             for down in (True, False):
                 machine.qmp("input-send-event", events=[{"type": "btn", "data": {
                     "button": "left", "down": down}}])
@@ -131,19 +163,19 @@ def main():
         normal_x = (width - normal_width) // 2
         normal_y = (height - normal_height) // 2 - 12
         click(normal_x + normal_width - 77, normal_y + 24)
-        assert b"AOS window maximized" in serial.read_bytes(), "maximize button did not work"
+        wait_log(b"AOS window maximized")
         machine.screenshot(str(OUT / "window-maximized-preview.png"))
         click(width - 77, 68)
-        assert b"AOS window restored" in serial.read_bytes(), "restore button did not work"
+        wait_log(b"AOS window restored")
         click(normal_x + normal_width - 123, normal_y + 24)
-        assert b"AOS window minimized" in serial.read_bytes(), "minimize button did not work"
+        wait_log(b"AOS window minimized")
         machine.screenshot(str(OUT / "window-minimized-preview.png"))
         machine.key("ret")
+        wait_log(b"AOS window reopened")
         machine.key("ctrl", "s")
-        assert serial.read_bytes().count(b"AOS Notes saved to FAT12") >= 2, \
-            "minimized Notes did not reopen with a working editor"
+        wait_log(b"AOS Notes saved to FAT12", 2)
         click(normal_x + normal_width - 31, normal_y + 24)
-        assert b"AOS window closed" in serial.read_bytes(), "close button did not work"
+        wait_log(b"AOS window closed")
         machine.key("ret")
         deadline = time.time() + 3
         while (serial.read_bytes().count(b"AOS window reopened") < 2
@@ -152,12 +184,6 @@ def main():
         assert serial.read_bytes().count(b"AOS window reopened") >= 2, \
             "closed app could not reopen from its taskbar selection"
         machine.screenshot(str(OUT / "window-controls-preview.png"))
-
-        def wait_log(message, count=1):
-            deadline = time.time() + 5
-            while serial.read_bytes().count(message) < count and time.time() < deadline:
-                time.sleep(.1)
-            assert serial.read_bytes().count(message) >= count, message.decode()
 
         machine.key("meta_l")
         wait_log(b"AOS Start menu opened")
@@ -183,27 +209,46 @@ def main():
         machine.screenshot(str(OUT / "aos-desktop-preview.png"))
         click(28, height - 28)
         wait_log(b"AOS Start menu opened", 2)
-        menu_y = height - 56 - min(560, height - 72)
+        menu_y = height - 56 - min(540, height - 72)
         click(470, menu_y + 198)
         wait_log(b"AOS Start launched: Notes")
         click(28, height - 28)
         wait_log(b"AOS Start menu opened", 3)
         click(455, height - 85)
-        wait_log(b"AOS Start launched: Power")
+        wait_log(b"AOS Start power menu opened")
+        machine.screenshot(str(OUT / "start-power-preview.png"))
+        machine.key("esc")
         machine.key("esc")
         click(28, height - 28)
         wait_log(b"AOS Start menu opened", 4)
         click(width - 100, height - 150)
         wait_log(b"AOS Start menu dismissed")
-        click(288, height - 28)
+        click(344, height - 28)
         wait_log(b"AOS taskbar minimized window")
-        click(288, height - 28)
-        wait_log(b"Mouse taskbar application: 0000000000000000", 2)
+        click(344, height - 28)
+        wait_log(b"Mouse taskbar application: 0000000000000001", 2)
         machine.key("ctrl", "esc")
         wait_log(b"AOS Start menu opened", 5)
         machine.key("esc")
         time.sleep(.4)
         machine.screenshot(str(OUT / "start-dismissed-preview.png"))
+        # The third row of pinned tiles launches apps too.
+        click(28, height - 28)
+        wait_log(b"AOS Start menu opened", 6)
+        click(374, menu_y + 362 + 40)
+        wait_log(b"AOS Start launched: Terminal")
+        # Verify native Start -> Power -> Restart actually reboots cleanly back to desktop!
+        click(28, height - 28)
+        wait_log(b"AOS Start menu opened", 7)
+        click(455, height - 85)
+        wait_log(b"AOS Start power menu opened", 2)
+        click(430, height - 144)
+        wait_log(b"AOS restart requested")
+        deadline = time.time() + 30
+        while serial.read_bytes().count(b"Framebuffer painted by kernel") < 2 and time.time() < deadline:
+            time.sleep(.2)
+        assert serial.read_bytes().count(b"Framebuffer painted by kernel") >= 2, \
+            "Restart did not reboot cleanly back to the AOS desktop"
     assert digest(iso) == before, "running the live system modified its ISO"
     print(f"[PASS] AOS ISO boot, full-screen red splash, Start search/pins/power, taskbar, windows, cursor and saves: {iso}")
 

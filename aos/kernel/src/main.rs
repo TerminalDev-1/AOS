@@ -6,7 +6,14 @@ use core::arch::asm;
 use core::ptr::{copy_nonoverlapping, read_unaligned, write_bytes, write_volatile};
 use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
+mod gfx;
+mod io;
+mod storage;
 mod user;
+
+use gfx::*;
+use io::*;
+use storage::*;
 
 #[panic_handler]
 fn panic(_: &core::panic::PanicInfo) -> ! {
@@ -18,15 +25,22 @@ static TICKS: AtomicU64 = AtomicU64::new(0);
 static TASKBAR_FOCUS: AtomicU64 = AtomicU64::new(0);
 const TASKBAR_TILE: usize = 56;
 const TASKBAR_APPS_X: usize = 260;
-const TASKBAR_BUFFER_WIDTH: usize = 8192;
 const TASKBAR_BUFFER_HEIGHT: usize = 56;
-static TASKBAR_DRAW: AtomicBool = AtomicBool::new(false);
-static TASKBAR_ORIGIN_X: AtomicUsize = AtomicUsize::new(0);
-static TASKBAR_ORIGIN_Y: AtomicUsize = AtomicUsize::new(0);
-static SHELL_BUFFER_STRIDE: AtomicUsize = AtomicUsize::new(TASKBAR_BUFFER_WIDTH);
-static SHELL_BUFFER_HEIGHT: AtomicUsize = AtomicUsize::new(TASKBAR_BUFFER_HEIGHT);
-static mut TASKBAR_BUFFER: [u8; TASKBAR_BUFFER_WIDTH * TASKBAR_BUFFER_HEIGHT * 4] =
-    [0; TASKBAR_BUFFER_WIDTH * TASKBAR_BUFFER_HEIGHT * 4];
+
+// Fast RAM compositor buffers (allocated dynamically from UEFI conventional memory).
+static BACKBUFFER_PTR: AtomicUsize = AtomicUsize::new(0);
+static WALLPAPER_PTR: AtomicUsize = AtomicUsize::new(0);
+static BLUR_SCRATCH_PTR: AtomicUsize = AtomicUsize::new(0);
+static START_BG_PTR: AtomicUsize = AtomicUsize::new(0);
+static COMP_WIDTH: AtomicUsize = AtomicUsize::new(0);
+static COMP_HEIGHT: AtomicUsize = AtomicUsize::new(0);
+
+// Dirty bounding box in screen pixels (exclusive max).
+static DIRTY_MIN_X: AtomicUsize = AtomicUsize::new(usize::MAX);
+static DIRTY_MIN_Y: AtomicUsize = AtomicUsize::new(usize::MAX);
+static DIRTY_MAX_X: AtomicUsize = AtomicUsize::new(0);
+static DIRTY_MAX_Y: AtomicUsize = AtomicUsize::new(0);
+
 static RAM_DISK_PTR: AtomicUsize = AtomicUsize::new(0);
 static RAM_DISK_SIZE: AtomicUsize = AtomicUsize::new(0);
 static USE_RAM_DISK: AtomicBool = AtomicBool::new(false);
@@ -34,11 +48,133 @@ static WINDOW_VISIBLE: AtomicBool = AtomicBool::new(true);
 static WINDOW_MAXIMIZED: AtomicBool = AtomicBool::new(false);
 static SHELL_ACTIVE: AtomicUsize = AtomicUsize::new(0);
 static START_OPEN: AtomicBool = AtomicBool::new(false);
+static START_POWER_OPEN: AtomicBool = AtomicBool::new(false);
 const START_BACKING_SIDE: usize = 576;
 static START_BACKING_VALID: AtomicBool = AtomicBool::new(false);
-static mut START_BACKING: [u8; START_BACKING_SIDE * START_BACKING_SIDE * 4] =
-    [0; START_BACKING_SIDE * START_BACKING_SIDE * 4];
 const WINDOW_BUTTON_WIDTH: usize = 46;
+// Decluttered taskbar: core desktop apps only (System & Power live in Start).
+const TASKBAR_APPS: [usize; 6] = [0, 1, 7, 3, 4, 5];
+
+fn taskbar_slot_of(app: usize) -> Option<usize> {
+    TASKBAR_APPS.iter().position(|&id| id == app)
+}
+
+fn taskbar_step(current: usize, delta: isize) -> usize {
+    let idx = taskbar_slot_of(current).unwrap_or(0) as isize;
+    let next = (idx + delta).clamp(0, (TASKBAR_APPS.len() - 1) as isize) as usize;
+    TASKBAR_APPS[next]
+}
+
+#[inline]
+fn mark_dirty(x: usize, y: usize, w: usize, h: usize) {
+    if w == 0 || h == 0 {
+        return;
+    }
+    let cw = COMP_WIDTH.load(Ordering::Relaxed);
+    let ch = COMP_HEIGHT.load(Ordering::Relaxed);
+    if cw == 0 || ch == 0 || x >= cw || y >= ch {
+        return;
+    }
+    let x1 = x.saturating_add(w).min(cw);
+    let y1 = y.saturating_add(h).min(ch);
+    if x < DIRTY_MIN_X.load(Ordering::Relaxed) {
+        DIRTY_MIN_X.store(x, Ordering::Relaxed);
+    }
+    if y < DIRTY_MIN_Y.load(Ordering::Relaxed) {
+        DIRTY_MIN_Y.store(y, Ordering::Relaxed);
+    }
+    if x1 > DIRTY_MAX_X.load(Ordering::Relaxed) {
+        DIRTY_MAX_X.store(x1, Ordering::Relaxed);
+    }
+    if y1 > DIRTY_MAX_Y.load(Ordering::Relaxed) {
+        DIRTY_MAX_Y.store(y1, Ordering::Relaxed);
+    }
+}
+
+#[inline]
+fn pack_rgb(info: &BootInfo, rgb: [u8; 3]) -> u32 {
+    if info.pixel_format == 1 {
+        (rgb[2] as u32) | ((rgb[1] as u32) << 8) | ((rgb[0] as u32) << 16)
+    } else {
+        (rgb[0] as u32) | ((rgb[1] as u32) << 8) | ((rgb[2] as u32) << 16)
+    }
+}
+
+fn compositor_init(frames: &mut FrameAllocator<'_>, info: &BootInfo) -> bool {
+    let pixels = info.width.saturating_mul(info.height);
+    if pixels == 0 {
+        return false;
+    }
+    let pages = (pixels * 4).div_ceil(4096);
+    let start_pages = (START_BACKING_SIDE * START_BACKING_SIDE * 4).div_ceil(4096);
+    let Some(bb) = frames.allocate_contiguous(pages) else { return false; };
+    let Some(wp) = frames.allocate_contiguous(pages) else { return false; };
+    let Some(blur) = frames.allocate_contiguous(pages) else { return false; };
+    let Some(start_bg) = frames.allocate_contiguous(start_pages) else { return false; };
+
+    BACKBUFFER_PTR.store(bb as usize, Ordering::Relaxed);
+    WALLPAPER_PTR.store(wp as usize, Ordering::Relaxed);
+    BLUR_SCRATCH_PTR.store(blur as usize, Ordering::Relaxed);
+    START_BG_PTR.store(start_bg as usize, Ordering::Relaxed);
+    COMP_WIDTH.store(info.width, Ordering::Relaxed);
+    COMP_HEIGHT.store(info.height, Ordering::Relaxed);
+
+    // Pre-render the smooth purple-blue gradient wallpaper ONCE into cached RAM!
+    let w = info.width as i64;
+    let h = info.height as i64;
+    let wp_ptr = wp as *mut u32;
+    for py in 0..info.height {
+        let row = py * info.width;
+        for px in 0..info.width {
+            let colour = wallpaper_colour(w, h, px as i64, py as i64);
+            unsafe {
+                wp_ptr.add(row + px).write(pack_rgb(info, colour));
+            }
+        }
+    }
+    true
+}
+
+fn compositor_present(info: &BootInfo, mouse: Option<&Mouse>) {
+    let x0 = DIRTY_MIN_X.swap(usize::MAX, Ordering::Relaxed);
+    let y0 = DIRTY_MIN_Y.swap(usize::MAX, Ordering::Relaxed);
+    let x1 = DIRTY_MAX_X.swap(0, Ordering::Relaxed);
+    let y1 = DIRTY_MAX_Y.swap(0, Ordering::Relaxed);
+    if x0 >= x1 || y0 >= y1 {
+        return;
+    }
+    let bb = BACKBUFFER_PTR.load(Ordering::Relaxed) as *const u32;
+    if bb.is_null() {
+        return;
+    }
+    let width = x1 - x0;
+    let copy_bytes = width * 4;
+    let comp_w = info.width;
+    for row in y0..y1 {
+        let src_off = row * comp_w + x0;
+        let dst_off = (row * info.stride + x0) * 4;
+        if dst_off + copy_bytes > info.framebuffer_size {
+            break;
+        }
+        unsafe {
+            copy_nonoverlapping(
+                bb.add(src_off) as *const u8,
+                info.framebuffer.add(dst_off),
+                copy_bytes,
+            );
+        }
+    }
+    if let Some(m) = mouse {
+        if m.drawn
+            && m.x < x1
+            && m.x + CURSOR_WIDTH > x0
+            && m.y < y1
+            && m.y + CURSOR_HEIGHT > y0
+        {
+            m.blit_cursor(info);
+        }
+    }
+}
 
 const CURSOR_WIDTH: usize = 24;
 const CURSOR_HEIGHT: usize = 30;
@@ -51,7 +187,7 @@ const CURSOR_INTERIOR: [(i32, i32); 7] =
 #[derive(Clone, Copy)]
 struct CursorInk { shadow: u8, outline: u8, interior: u8 }
 
-fn cursor_contains(px: i32, py: i32, shape: &[(i32, i32); 7],
+fn cursor_contains(px: i32, py: i32, shape: &[(i32, i32)],
                    offset_x: i32, offset_y: i32) -> bool {
     let mut inside = false;
     for edge in 0..shape.len() {
@@ -72,7 +208,7 @@ fn cursor_contains(px: i32, py: i32, shape: &[(i32, i32); 7],
     inside
 }
 
-fn cursor_coverage(x: usize, y: usize, shape: &[(i32, i32); 7],
+fn cursor_coverage(x: usize, y: usize, shape: &[(i32, i32)],
                    offset_x: i32, offset_y: i32) -> u8 {
     let mut covered = 0u16;
     for sy in 0..4 {
@@ -92,8 +228,6 @@ struct Mouse {
     packet: [u8; 3],
     index: usize,
     left_down: bool,
-    backing: [u8; CURSOR_PIXELS * 4],
-    rendered: [u8; CURSOR_PIXELS * 3],
     ink: [CursorInk; CURSOR_PIXELS],
     drawn: bool,
 }
@@ -112,67 +246,94 @@ impl Mouse {
         }
         Self { x: info.width / 2, y: info.height / 2,
                packet: [0; 3], index: 0, left_down: false,
-               backing: [0; CURSOR_PIXELS * 4],
-               rendered: [0; CURSOR_PIXELS * 3], ink, drawn: false }
+               ink, drawn: false }
     }
 
     fn erase(&mut self, info: &BootInfo) {
         if !self.drawn { return; }
-        for row in 0..CURSOR_HEIGHT {
-            for col in 0..CURSOR_WIDTH {
-                let index = row * CURSOR_WIDTH + col;
-                let ink = self.ink[index];
-                if ink.shadow == 0 && ink.outline == 0 && ink.interior == 0 { continue; }
-                if self.x + col >= info.width || self.y + row >= info.height { continue; }
-                let src = index * 4;
-                let dest = ((self.y + row) * info.stride + self.x + col) * 4;
-                if dest + 4 > info.framebuffer_size { continue; }
-                let still_cursor = (0..3).all(|byte| unsafe {
-                    core::ptr::read_volatile(info.framebuffer.add(dest + byte)) ==
-                        self.rendered[index * 3 + byte]
-                });
-                if still_cursor {
-                    for byte in 0..4 {
-                        unsafe { write_volatile(info.framebuffer.add(dest + byte),
-                                                 self.backing[src + byte]); }
-                    }
+        let bb = BACKBUFFER_PTR.load(Ordering::Relaxed) as *const u32;
+        if !bb.is_null() {
+            let max_w = CURSOR_WIDTH.min(info.width.saturating_sub(self.x));
+            let max_h = CURSOR_HEIGHT.min(info.height.saturating_sub(self.y));
+            let copy_bytes = max_w * 4;
+            for row in 0..max_h {
+                let sy = self.y + row;
+                let src = sy * info.width + self.x;
+                let dst = (sy * info.stride + self.x) * 4;
+                if dst + copy_bytes > info.framebuffer_size { break; }
+                unsafe {
+                    copy_nonoverlapping(
+                        bb.add(src) as *const u8,
+                        info.framebuffer.add(dst),
+                        copy_bytes,
+                    );
                 }
             }
         }
         self.drawn = false;
     }
 
-    fn draw(&mut self, info: &BootInfo) {
-        if self.drawn { return; }
-        for row in 0..CURSOR_HEIGHT {
-            for col in 0..CURSOR_WIDTH {
-                let index = row * CURSOR_WIDTH + col;
-                let ink = self.ink[index];
-                if ink.shadow == 0 && ink.outline == 0 && ink.interior == 0 { continue; }
-                if self.x + col >= info.width || self.y + row >= info.height { continue; }
-                let src = index * 4;
-                let dest = ((self.y + row) * info.stride + self.x + col) * 4;
-                if dest + 4 > info.framebuffer_size { continue; }
-                for byte in 0..4 {
-                    self.backing[src + byte] = unsafe { core::ptr::read_volatile(info.framebuffer.add(dest + byte)) };
+    fn blit_cursor(&self, info: &BootInfo) {
+        let bb = BACKBUFFER_PTR.load(Ordering::Relaxed) as *const u32;
+        if bb.is_null() { return; }
+        let max_w = CURSOR_WIDTH.min(info.width.saturating_sub(self.x));
+        let max_h = CURSOR_HEIGHT.min(info.height.saturating_sub(self.y));
+        if max_w == 0 || max_h == 0 { return; }
+        let mut row_buf = [0u32; CURSOR_WIDTH];
+        let dark = if info.pixel_format == 1 { [58u16, 39, 28] } else { [28u16, 39, 58] };
+        for row in 0..max_h {
+            let sy = self.y + row;
+            let src_row = sy * info.width + self.x;
+            for col in 0..max_w {
+                let bg = unsafe { bb.add(src_row + col).read() };
+                let ink = self.ink[row * CURSOR_WIDTH + col];
+                if ink.shadow == 0 && ink.outline == 0 && ink.interior == 0 {
+                    row_buf[col] = bg;
+                    continue;
                 }
-                for channel in 0..3 {
-                    let dark = if info.pixel_format == 1 {
-                        [58u16, 39, 28][channel]
-                    } else { [28u16, 39, 58][channel] };
-                    let mut value = self.backing[src + channel] as u16;
-                    for (colour, alpha) in [(20u16, ink.shadow), (dark, ink.outline),
-                                             (255u16, ink.interior)] {
-                        value = (value * (255 - alpha as u16) + colour * alpha as u16)
-                            / 255;
-                    }
-                    let value = value as u8;
-                    self.rendered[index * 3 + channel] = value;
-                    unsafe { write_volatile(info.framebuffer.add(dest + channel), value); }
+                let mut c0 = (bg & 0xff) as u16;
+                let mut c1 = ((bg >> 8) & 0xff) as u16;
+                let mut c2 = ((bg >> 16) & 0xff) as u16;
+                if ink.shadow != 0 {
+                    let a = ink.shadow as u16;
+                    let inv = 255 - a;
+                    c0 = (c0 * inv + 20 * a) / 255;
+                    c1 = (c1 * inv + 20 * a) / 255;
+                    c2 = (c2 * inv + 20 * a) / 255;
                 }
+                if ink.outline != 0 {
+                    let a = ink.outline as u16;
+                    let inv = 255 - a;
+                    c0 = (c0 * inv + dark[0] * a) / 255;
+                    c1 = (c1 * inv + dark[1] * a) / 255;
+                    c2 = (c2 * inv + dark[2] * a) / 255;
+                }
+                if ink.interior != 0 {
+                    let a = ink.interior as u16;
+                    let inv = 255 - a;
+                    c0 = (c0 * inv + 255 * a) / 255;
+                    c1 = (c1 * inv + 255 * a) / 255;
+                    c2 = (c2 * inv + 255 * a) / 255;
+                }
+                row_buf[col] = (c0 as u32) | ((c1 as u32) << 8) | ((c2 as u32) << 16);
+            }
+            let dst = (sy * info.stride + self.x) * 4;
+            let copy_bytes = max_w * 4;
+            if dst + copy_bytes > info.framebuffer_size { break; }
+            unsafe {
+                copy_nonoverlapping(
+                    row_buf.as_ptr() as *const u8,
+                    info.framebuffer.add(dst),
+                    copy_bytes,
+                );
             }
         }
+    }
+
+    fn draw(&mut self, info: &BootInfo) {
+        if self.drawn { return; }
         self.drawn = true;
+        self.blit_cursor(info);
     }
 
     fn packet_byte(&mut self, byte: u8, info: &BootInfo) -> bool {
@@ -183,8 +344,9 @@ impl Mouse {
         self.index = 0;
         if self.packet[0] & 0xc0 == 0 {
             self.erase(info);
-            let dx = self.packet[1] as i8 as isize;
-            let dy = self.packet[2] as i8 as isize;
+            // PS/2 deltas are nine-bit signed values, with signs in the header.
+            let dx = self.packet[1] as isize - ((self.packet[0] & 0x10) as isize * 16);
+            let dy = self.packet[2] as isize - ((self.packet[0] & 0x20) as isize * 8);
             self.x = self.x.saturating_add_signed(dx).min(info.width.saturating_sub(1));
             self.y = self.y.saturating_add_signed(-dy).min(info.height.saturating_sub(1));
             self.draw(info);
@@ -194,6 +356,51 @@ impl Mouse {
         self.left_down = pressed;
         click
     }
+
+    fn absolute_event(&mut self, info: &BootInfo) -> bool {
+        if !vmmouse_pending() { return false; }
+        let [buttons, x, y, _] = vmport(39, 4);
+        self.erase(info);
+        self.x = (x.min(65535) as usize * info.width / 65536).min(info.width - 1);
+        self.y = (y.min(65535) as usize * info.height / 65536).min(info.height - 1);
+        self.draw(info);
+        let pressed = buttons & 0x20 != 0;
+        let click = pressed && !self.left_down;
+        self.left_down = pressed;
+        click
+    }
+}
+
+// QEMU's VMware-compatible pointer provides coordinates without a host grab.
+// Protocol: https://github.com/qemu/qemu/blob/v9.2.0/hw/i386/vmmouse.c
+// Preserve RBX, which LLVM reserves in some compilation modes.
+fn vmport(command: u32, value: u32) -> [u32; 4] {
+    let mut a = 0x564d5868u32;
+    let mut b = value;
+    let mut c = command;
+    let mut d = 0x5658u32;
+    unsafe {
+        asm!("push rbx", "mov ebx, esi", "in eax, dx", "mov esi, ebx", "pop rbx",
+             inout("eax") a, inout("esi") b, inout("ecx") c, inout("edx") d,
+             lateout("edi") _);
+    }
+    [a, b, c, d]
+}
+
+fn vmmouse_enable() -> bool {
+    if vmport(10, !0x564d5868)[1] != 0x564d5868 { return false; }
+    vmport(41, 0x45414552); // Read device ID and enable its event queue.
+    if vmport(40, 0)[0] != 1 || vmport(39, 1)[0] != 0x3442554a {
+        vmport(41, 0xf5);
+        return false;
+    }
+    vmport(41, 0x53424152); // Absolute coordinates.
+    true
+}
+
+fn vmmouse_pending() -> bool {
+    let status = vmport(40, 0)[0];
+    status >> 16 == 0 && status & 0xffff >= 4
 }
 
 core::arch::global_asm!(r#"
@@ -327,12 +534,21 @@ pub extern "sysv64" fn kernel_main(info_ptr: *const BootInfo) -> ! {
         serial_write(b"AOS FAT12 volume unavailable\r\n");
     }
 
+    if compositor_init(&mut frames, info) {
+        serial_write(b"RAM compositor and cached wallpaper initialized\r\n");
+    } else {
+        serial_write(b"RAM compositor allocation failed\r\n");
+    }
+
     // QEMU/EDK2 keeps the linear framebuffer mapping live after the handoff.
     // A page-table manager must map it explicitly before replacing that map.
     render_desktop(info, disk);
+    compositor_present(info, None);
     serial_write(b"Framebuffer painted by kernel\r\n");
     let mouse_ready = ps2_enable_mouse();
     if mouse_ready { serial_write(b"PS/2 mouse enabled\r\n"); }
+    let absolute_mouse = mouse_ready && vmmouse_enable();
+    if absolute_mouse { serial_write(b"QEMU absolute mouse enabled\r\n"); }
     store_serial_init();
     let mut mouse = Mouse::new(info);
     if mouse_ready { mouse.draw(info); }
@@ -354,8 +570,12 @@ pub extern "sysv64" fn kernel_main(info_ptr: *const BootInfo) -> ! {
     let mut write_cursor = write_length;
     let mut terminal_line = [0u8; 64];
     let mut terminal_length = 0usize;
+    let mut terminal_last = [0u8; 64];
+    let mut terminal_last_length = 0usize;
     let mut terminal_output = [0u8; 2048];
-    let mut terminal_output_length = 0usize;
+    let motd = b"AOS 0.1.0 x86_64 UEFI  -  Type 'help' or 'neofetch'\n";
+    terminal_output[..motd.len()].copy_from_slice(motd);
+    let mut terminal_output_length = motd.len();
     let mut program_output = [0u8; 256];
     let mut store_catalogue = [0u8; 42 * 16];
     let mut store_count = 0usize;
@@ -409,20 +629,27 @@ pub extern "sysv64" fn kernel_main(info_ptr: *const BootInfo) -> ! {
             active = selected;
             opened_file = None;
             START_OPEN.store(false, Ordering::Relaxed);
+            START_POWER_OPEN.store(false, Ordering::Relaxed);
             WINDOW_VISIBLE.store(true, Ordering::Relaxed);
             redraw_current_window!();
         }};
     }
     loop {
+        compositor_present(info, if mouse_ready { Some(&mouse) } else { None });
         let controller_status = inb(0x64);
-        if controller_status & 1 != 0 {
-            let scan = inb(0x60);
-            if controller_status & 0x20 != 0 {
-                if mouse_ready && mouse.packet_byte(scan, info) {
+        let controller_input = controller_status & 1 != 0;
+        if controller_input || (absolute_mouse && vmmouse_pending()) {
+            let scan = if controller_input { inb(0x60) } else { 0 };
+            if !controller_input || controller_status & 0x20 != 0 {
+                let click = mouse_ready && if absolute_mouse {
+                    mouse.absolute_event(info)
+                } else { mouse.packet_byte(scan, info) };
+                if click {
                     let taskbar_y = info.height - TASKBAR_BUFFER_HEIGHT;
                     if mouse.y >= taskbar_y && mouse.x < TASKBAR_APPS_X - 8 {
                         let open = mouse.x >= 56 || !START_OPEN.load(Ordering::Relaxed);
                         START_OPEN.store(open, Ordering::Relaxed);
+                        START_POWER_OPEN.store(false, Ordering::Relaxed);
                         start_query_length = 0;
                         start_selection = 0;
                         mouse.erase(info);
@@ -438,17 +665,42 @@ pub extern "sysv64" fn kernel_main(info_ptr: *const BootInfo) -> ! {
                         let mut app = None;
                         if mouse.x >= sx && mouse.x < sx + sw
                             && mouse.y >= sy && mouse.y < sy + sh {
-                            if mouse.x < sx + 306 && mouse.y >= sy + 112
+                            // Native Power popover inside Start menu
+                            if START_POWER_OPEN.load(Ordering::Relaxed) {
+                                let px = sx + sw - 196;
+                                let py = sy + sh - 154;
+                                if mouse.x >= px && mouse.x < px + 180
+                                    && mouse.y >= py + 8 && mouse.y < py + 44 {
+                                    system_power_off();
+                                } else if mouse.x >= px && mouse.x < px + 180
+                                    && mouse.y >= py + 48 && mouse.y < py + 84 {
+                                    system_restart();
+                                } else {
+                                    START_POWER_OPEN.store(false, Ordering::Relaxed);
+                                    mouse.erase(info);
+                                    render_start_menu(info, &start_query[..start_query_length], start_selection);
+                                    mouse.draw(info);
+                                    continue;
+                                }
+                            }
+                            if mouse.y >= sy + sh - 58 && mouse.x >= sx + sw - 160 {
+                                let pop = !START_POWER_OPEN.load(Ordering::Relaxed);
+                                START_POWER_OPEN.store(pop, Ordering::Relaxed);
+                                mouse.erase(info);
+                                render_start_menu(info, &start_query[..start_query_length], start_selection);
+                                mouse.draw(info);
+                                serial_write(if pop { b"AOS Start power menu opened\r\n" }
+                                             else { b"AOS Start power menu closed\r\n" });
+                                continue;
+                            } else if mouse.x < sx + 306 && mouse.y >= sy + 112
                                 && mouse.y < sy + 112 + 7 * 48 {
                                 app = start_app_at(&start_query[..start_query_length],
                                                     (mouse.y - sy - 112) / 48);
                             } else if mouse.x >= sx + 330 && mouse.x < sx + 514
-                                && mouse.y >= sy + 150 && mouse.y < sy + 352 {
+                                && mouse.y >= sy + 150 && mouse.y < sy + 150 + 3 * 106 {
                                 let col = (mouse.x - sx - 330) / 96;
                                 let row = (mouse.y - sy - 150) / 106;
-                                if col < 2 && row < 2 { app = Some([7, 1, 0, 2][row * 2 + col]); }
-                            } else if mouse.y >= sy + sh - 58 && mouse.x >= sx + sw - 160 {
-                                app = Some(6);
+                                if col < 2 && row < 3 { app = Some(START_PINS[row * 2 + col]); }
                             }
                             if let Some(app) = app {
                                 mouse.erase(info);
@@ -460,6 +712,7 @@ pub extern "sysv64" fn kernel_main(info_ptr: *const BootInfo) -> ! {
                             }
                         } else {
                             START_OPEN.store(false, Ordering::Relaxed);
+                            START_POWER_OPEN.store(false, Ordering::Relaxed);
                             mouse.erase(info);
                             redraw_shell!();
                             mouse.draw(info);
@@ -492,35 +745,72 @@ pub extern "sysv64" fn kernel_main(info_ptr: *const BootInfo) -> ! {
                         continue;
                     }
                     if mouse.y >= taskbar_y
-                        && mouse.x >= TASKBAR_APPS_X && mouse.x < TASKBAR_APPS_X + 8 * TASKBAR_TILE
+                        && mouse.x >= TASKBAR_APPS_X && mouse.x < TASKBAR_APPS_X + TASKBAR_APPS.len() * TASKBAR_TILE
                     {
                         let tile = (mouse.x - TASKBAR_APPS_X) / TASKBAR_TILE;
+                        let app_id = TASKBAR_APPS[tile];
                         mouse.erase(info);
-                        if tile == active && WINDOW_VISIBLE.load(Ordering::Relaxed) {
+                        if app_id == active && WINDOW_VISIBLE.load(Ordering::Relaxed) {
                             WINDOW_VISIBLE.store(false, Ordering::Relaxed);
                             paint_wallpaper(info);
                             render_taskbar(info, selected);
                             serial_write(b"AOS taskbar minimized window\r\n");
                         } else {
-                            activate_application!(tile);
+                            activate_application!(app_id);
                         }
                         mouse.draw(info);
                         serial_write(b"Mouse taskbar application: ");
                         serial_hex(active as u64);
                         serial_write(b"\r\n");
-                    } else if WINDOW_VISIBLE.load(Ordering::Relaxed)
-                        && active == 0 && opened_file.is_none() {
-                        let (wx, wy, _, _) = window_rect(info);
-                        if mouse.x >= wx + 32 && mouse.x < wx + 502
-                            && mouse.y >= wy + 112 && mouse.y < wy + 112 + 12 * 24
+                    } else if WINDOW_VISIBLE.load(Ordering::Relaxed) && active == 0 {
+                        let (wx, wy, ww, wh) = window_rect(info);
+                        // Clickable "< Back" button in Files toolbar
+                        if mouse.y >= wy + 60 && mouse.y < wy + 88 && mouse.x >= wx + 22 && mouse.x < wx + 94 {
+                            if opened_file.take().is_some() {
+                                render_file_listing(info, disk, file_selection, current_directory);
+                            } else if directory_depth > 0 {
+                                directory_depth -= 1;
+                                current_directory = directory_stack[directory_depth];
+                                file_selection = 0;
+                                render_file_listing(info, disk, file_selection, current_directory);
+                            }
+                        } else if opened_file.is_none()
+                            && mouse.x >= wx + 22 && mouse.x < wx + ww - 22
+                            && mouse.y >= wy + 120 && mouse.y < wy + wh - 24
                         {
-                            let scroll = file_selection.saturating_sub(10);
-                            file_selection = (scroll + (mouse.y - wy - 112) / 24)
-                                .min(disk.map_or(0, |root| directory_count(root,
-                                    current_directory).saturating_sub(1)));
-                            mouse.erase(info);
-                            render_file_listing(info, disk, file_selection, current_directory);
-                            mouse.draw(info);
+                            let row = (mouse.y - (wy + 120)) / 34;
+                            let scroll = file_selection.saturating_sub(7);
+                            let count = disk.map_or(0, |root| directory_count(root, current_directory));
+                            let clicked = scroll + row;
+                            if clicked < count {
+                                let open_now = clicked == file_selection || mouse.x >= wx + ww - 96;
+                                file_selection = clicked;
+                                if open_now {
+                                    if let Some(file) = disk.and_then(|root|
+                                        file_at_directory(root, current_directory, file_selection)) {
+                                        if file.attributes & 0x10 != 0 && file.first_cluster >= 2
+                                            && directory_depth < directory_stack.len() {
+                                            directory_stack[directory_depth] = current_directory;
+                                            directory_depth += 1;
+                                            current_directory = file.first_cluster;
+                                            file_selection = 0;
+                                            render_file_listing(info, disk, file_selection, current_directory);
+                                            serial_write(b"AOS folder opened\r\n");
+                                        } else if &file.name[8..11] == b"TXT" {
+                                            let file_length = read_file(disk.unwrap(), file, &mut file_buffer);
+                                            opened_file = Some(file);
+                                            render_file_view(info, file, &file_buffer[..file_length]);
+                                            serial_write(b"AOS text file opened: ");
+                                            serial_write(&file.name);
+                                            serial_write(b"\r\n");
+                                        } else {
+                                            render_file_listing(info, disk, file_selection, current_directory);
+                                        }
+                                    }
+                                } else {
+                                    render_file_listing(info, disk, file_selection, current_directory);
+                                }
+                            }
                         }
                     }
                 }
@@ -547,7 +837,14 @@ pub extern "sysv64" fn kernel_main(info_ptr: *const BootInfo) -> ! {
                 if START_OPEN.load(Ordering::Relaxed) {
                     mouse.erase(info);
                     match scan {
-                        0x01 => { START_OPEN.store(false, Ordering::Relaxed); redraw_shell!(); },
+                        0x01 => {
+                            if START_POWER_OPEN.swap(false, Ordering::Relaxed) {
+                                render_start_menu(info, &start_query[..start_query_length], start_selection);
+                            } else {
+                                START_OPEN.store(false, Ordering::Relaxed);
+                                redraw_shell!();
+                            }
+                        },
                         0x48 => start_selection = start_selection.saturating_sub(1),
                         0x50 => start_selection = (start_selection + 1).min(
                             start_app_count(&start_query[..start_query_length]).saturating_sub(1)),
@@ -576,8 +873,8 @@ pub extern "sysv64" fn kernel_main(info_ptr: *const BootInfo) -> ! {
                 }
                 if !WINDOW_VISIBLE.load(Ordering::Relaxed) {
                     match scan {
-                        0x4b => selected = selected.saturating_sub(1),
-                        0x4d => selected = (selected + 1).min(7),
+                        0x4b => selected = taskbar_step(selected, -1),
+                        0x4d => selected = taskbar_step(selected, 1),
                         0x1c | 0x01 => {
                             if scan == 0x01 { selected = 0; }
                             if selected != active { opened_file = None; }
@@ -680,30 +977,74 @@ pub extern "sysv64" fn kernel_main(info_ptr: *const BootInfo) -> ! {
                     }
                 }
                 if active == 3 && selected == 3 {
+                    if ctrl && scan == 0x26 {
+                        // Ctrl+L clears terminal like bash
+                        terminal_output_length = 0;
+                        render_terminal(info, &terminal_output[..terminal_output_length],
+                                        &terminal_line[..terminal_length]);
+                        continue;
+                    }
+                    if scan == 0x48 {
+                        // Up arrow recalls last command
+                        terminal_line[..terminal_last_length]
+                            .copy_from_slice(&terminal_last[..terminal_last_length]);
+                        terminal_length = terminal_last_length;
+                        render_terminal(info, &terminal_output[..terminal_output_length],
+                                        &terminal_line[..terminal_length]);
+                        continue;
+                    }
                     if scan == 0x0e {
                         terminal_length = terminal_length.saturating_sub(1);
                     } else if scan == 0x1c {
+                        let cmd = &terminal_line[..terminal_length];
                         serial_write(b"AOS terminal command: ");
-                        serial_write(&terminal_line[..terminal_length]);
+                        serial_write(cmd);
                         serial_write(b"\r\n");
-                        terminal_output_length = terminal_command(
-                            disk, &terminal_line[..terminal_length], &mut terminal_output);
+                        if terminal_length > 0 {
+                            terminal_last[..terminal_length].copy_from_slice(cmd);
+                            terminal_last_length = terminal_length;
+                        }
+                        if cmd == b"clear" {
+                            terminal_output_length = 0;
+                        } else if cmd == b"reboot" {
+                            system_restart();
+                        } else if cmd == b"poweroff" || cmd == b"shutdown" {
+                            system_power_off();
+                        } else {
+                            let mut cmd_out = [0u8; 768];
+                            let out_len = if terminal_length == 0 {
+                                0
+                            } else {
+                                terminal_command(disk, info, cmd, &mut cmd_out)
+                            };
+                            terminal_append(&mut terminal_output, &mut terminal_output_length, b"user@aos:~$ ");
+                            terminal_append(&mut terminal_output, &mut terminal_output_length, cmd);
+                            terminal_append(&mut terminal_output, &mut terminal_output_length, b"\n");
+                            if out_len > 0 {
+                                terminal_append(&mut terminal_output, &mut terminal_output_length, &cmd_out[..out_len]);
+                                if cmd_out[out_len - 1] != b'\n' {
+                                    terminal_append(&mut terminal_output, &mut terminal_output_length, b"\n");
+                                }
+                            }
+                        }
                         terminal_length = 0;
-                    } else if let Some(letter) = scan_to_ascii(scan, shift) {
-                        if terminal_length < terminal_line.len() {
-                            terminal_line[terminal_length] = letter;
-                            terminal_length += 1;
+                    } else if !ctrl {
+                        if let Some(letter) = scan_to_ascii(scan, shift) {
+                            if terminal_length < terminal_line.len() {
+                                terminal_line[terminal_length] = letter;
+                                terminal_length += 1;
+                            }
                         }
                     }
-                    if scan == 0x0e || scan == 0x1c || scan_to_ascii(scan, shift).is_some() {
+                    if scan == 0x0e || scan == 0x1c || (!ctrl && scan_to_ascii(scan, shift).is_some()) {
                         render_terminal(info, &terminal_output[..terminal_output_length],
                                         &terminal_line[..terminal_length]);
                         continue;
                     }
                 }
                 match scan {
-                    0x4b => selected = selected.saturating_sub(1),
-                    0x4d => selected = (selected + 1).min(7),
+                    0x4b => selected = taskbar_step(selected, -1),
+                    0x4d => selected = taskbar_step(selected, 1),
                     0x48 if active == 0 && opened_file.is_none() => {
                         file_selection = file_selection.saturating_sub(1);
                         render_file_listing(info, disk, file_selection, current_directory);
@@ -777,8 +1118,7 @@ pub extern "sysv64" fn kernel_main(info_ptr: *const BootInfo) -> ! {
                                 }
                             }
                         } else if active == 6 {
-                            serial_write(b"AOS power off requested\r\n");
-                            outw(0x604, 0x2000);
+                            system_power_off();
                         } else if active == 5 {
                             let result = disk.and_then(|root| native_program_at(root, program_selection)
                                 .and_then(|file| {
@@ -864,16 +1204,13 @@ pub extern "sysv64" fn kernel_main(info_ptr: *const BootInfo) -> ! {
         let now = TICKS.load(Ordering::Relaxed);
         if now.wrapping_sub(last_frame) >= 2 {
             last_frame = now;
-            mouse.erase(info);
             if notes_dirty && active == 1 && WINDOW_VISIBLE.load(Ordering::Relaxed)
-                && !START_OPEN.load(Ordering::Relaxed)
-                && now % 10 < 2 {
+                && !START_OPEN.load(Ordering::Relaxed) {
                 render_notes(info, &note_buffer[..note_length], false);
                 notes_dirty = false;
             }
             if write_dirty && active == 7 && WINDOW_VISIBLE.load(Ordering::Relaxed)
-                && !START_OPEN.load(Ordering::Relaxed)
-                && now % 10 < 2 {
+                && !START_OPEN.load(Ordering::Relaxed) {
                 render_write(info, &write_buffer[..write_length], write_cursor, false);
                 write_dirty = false;
             }
@@ -888,407 +1225,10 @@ pub extern "sysv64" fn kernel_main(info_ptr: *const BootInfo) -> ! {
                     render_taskbar(info, selected);
                 }
             }
-            if mouse_ready { mouse.draw(info); }
+            compositor_present(info, if mouse_ready { Some(&mouse) } else { None });
         }
         core::hint::spin_loop();
     }
-}
-
-#[derive(Clone, Copy)]
-struct RootInfo {
-    fat_lba: u32,
-    fat_size: u32,
-    fat_count: u32,
-    lba: u32,
-    sectors: u32,
-    data_lba: u32,
-    volume_end_lba: u32,
-    sectors_per_cluster: u32,
-    entries: usize,
-}
-
-#[derive(Clone, Copy)]
-struct FileEntry {
-    name: [u8; 11],
-    attributes: u8,
-    first_cluster: u16,
-    size: u32,
-}
-
-const AIS64_MAGIC: &[u8; 8] = b"AIS64\0\x01\0";
-
-fn run_ais64(root: RootInfo, file: FileEntry, runtime: Option<&mut user::Runtime>,
-             output: &mut [u8; 256]) -> Option<usize> {
-    if file.size < 17 || file.size > 4096 { return None; }
-    let mut image = [0u8; 4096];
-    let count = read_file(root, file, &mut image);
-    if count != file.size as usize || &image[..8] != AIS64_MAGIC { return None; }
-    let length = u32::from_le_bytes(image[8..12].try_into().ok()?) as usize;
-    let entry = u32::from_le_bytes(image[12..16].try_into().ok()?) as usize;
-    if length == 0 || length > count - 16 || entry >= length { return None; }
-    runtime?.run(&image[16..16 + length], entry, output)
-}
-
-fn inw(port: u16) -> u16 {
-    let value: u16;
-    unsafe { asm!("in ax, dx", in("dx") port, out("ax") value) }
-    value
-}
-
-fn outw(port: u16, value: u16) {
-    unsafe { asm!("out dx, ax", in("dx") port, in("ax") value) }
-}
-
-fn ata_read_sector(lba: u32, buffer: &mut [u8; 512]) -> bool {
-    if USE_RAM_DISK.load(Ordering::Relaxed) {
-        let offset = lba as usize * 512;
-        let pointer = RAM_DISK_PTR.load(Ordering::Relaxed);
-        if pointer == 0 || offset + 512 > RAM_DISK_SIZE.load(Ordering::Relaxed) {
-            return false;
-        }
-        unsafe { core::ptr::copy_nonoverlapping((pointer + offset) as *const u8,
-                                                buffer.as_mut_ptr(), 512); }
-        return true;
-    }
-    ata_read_sector_raw(lba, buffer)
-}
-
-fn ata_read_sector_raw(lba: u32, buffer: &mut [u8; 512]) -> bool {
-    if lba > 0x0fff_ffff {
-        return false;
-    }
-    outb(0x1f6, 0xe0 | ((lba >> 24) as u8 & 0x0f));
-    outb(0x1f2, 1);
-    outb(0x1f3, lba as u8);
-    outb(0x1f4, (lba >> 8) as u8);
-    outb(0x1f5, (lba >> 16) as u8);
-    outb(0x1f7, 0x20);
-    let mut ready = false;
-    for _ in 0..1_000_000 {
-        let status = inb(0x1f7);
-        if status & 0x21 != 0 {
-            return false;
-        }
-        if status & 0x88 == 0x08 {
-            ready = true;
-            break;
-        }
-    }
-    if !ready {
-        return false;
-    }
-    for i in 0..256 {
-        let word = inw(0x1f0);
-        buffer[2 * i] = word as u8;
-        buffer[2 * i + 1] = (word >> 8) as u8;
-    }
-    true
-}
-
-fn ata_write_sector(lba: u32, buffer: &[u8; 512]) -> bool {
-    if USE_RAM_DISK.load(Ordering::Relaxed) {
-        let offset = lba as usize * 512;
-        let pointer = RAM_DISK_PTR.load(Ordering::Relaxed);
-        if pointer == 0 || offset + 512 > RAM_DISK_SIZE.load(Ordering::Relaxed) {
-            return false;
-        }
-        unsafe { core::ptr::copy_nonoverlapping(buffer.as_ptr(),
-                                                (pointer + offset) as *mut u8, 512); }
-        return true;
-    }
-    ata_write_sector_raw(lba, buffer)
-}
-
-fn ata_write_sector_raw(lba: u32, buffer: &[u8; 512]) -> bool {
-    if lba > 0x0fff_ffff { return false; }
-    outb(0x1f6, 0xe0 | ((lba >> 24) as u8 & 0x0f));
-    outb(0x1f2, 1);
-    outb(0x1f3, lba as u8);
-    outb(0x1f4, (lba >> 8) as u8);
-    outb(0x1f5, (lba >> 16) as u8);
-    outb(0x1f7, 0x30);
-    let mut ready = false;
-    for _ in 0..1_000_000 {
-        let status = inb(0x1f7);
-        if status & 0x21 != 0 { return false; }
-        if status & 0x88 == 0x08 { ready = true; break; }
-    }
-    if !ready { return false; }
-    for i in 0..256 {
-        outw(0x1f0, u16::from_le_bytes([buffer[2 * i], buffer[2 * i + 1]]));
-    }
-    outb(0x1f7, 0xe7);                 // flush ATA write cache
-    for _ in 0..1_000_000 {
-        let status = inb(0x1f7);
-        if status & 0x80 == 0 { return status & 0x21 == 0; }
-    }
-    false
-}
-
-fn read_root_info() -> Option<RootInfo> {
-    let mut boot = [0u8; 512];
-    if !ata_read_sector(0, &mut boot) || boot[510] != 0x55 || boot[511] != 0xaa {
-        return None;
-    }
-    let mut volume_lba = 0u32;
-    if u16::from_le_bytes([boot[11], boot[12]]) != 512 {
-        for slot in 0..4 {
-            let at = 446 + slot * 16;
-            if boot[at + 4] == 0x01 {
-                volume_lba = u32::from_le_bytes(
-                    [boot[at + 8], boot[at + 9], boot[at + 10], boot[at + 11]]);
-                break;
-            }
-        }
-        if volume_lba == 0 || !ata_read_sector(volume_lba, &mut boot) { return None; }
-    }
-    let sector_size = u16::from_le_bytes([boot[11], boot[12]]);
-    if sector_size != 512 || boot[16] == 0 {
-        return None;
-    }
-    let reserved = u16::from_le_bytes([boot[14], boot[15]]) as u32;
-    let fat_size = u16::from_le_bytes([boot[22], boot[23]]) as u32;
-    let entries = u16::from_le_bytes([boot[17], boot[18]]) as u32;
-    let root_lba = volume_lba + reserved + boot[16] as u32 * fat_size;
-    let root_sectors = (entries * 32).div_ceil(512);
-    let total_sectors = u16::from_le_bytes([boot[19], boot[20]]) as u32;
-    let mut count = 0usize;
-    for sector in 0..root_sectors {
-        let mut data = [0u8; 512];
-        if !ata_read_sector(root_lba + sector, &mut data) {
-            return None;
-        }
-        for slot in 0..16 {
-            let entry = &data[slot * 32..slot * 32 + 32];
-            if entry[0] == 0 { break; }
-            if entry[0] != 0xe5 && entry[11] != 0x0f && entry[11] & 0x08 == 0 {
-                count += 1;
-            }
-        }
-    }
-    Some(RootInfo {
-        fat_lba: volume_lba + reserved,
-        fat_size,
-        fat_count: boot[16] as u32,
-        lba: root_lba,
-        sectors: root_sectors,
-        data_lba: root_lba + root_sectors,
-        volume_end_lba: volume_lba + total_sectors,
-        sectors_per_cluster: boot[13] as u32,
-        entries: count,
-    })
-}
-
-fn file_at(root: RootInfo, wanted: usize) -> Option<FileEntry> {
-    let mut index = 0usize;
-    for sector in 0..root.sectors {
-        let mut data = [0u8; 512];
-        if !ata_read_sector(root.lba + sector, &mut data) { return None; }
-        for slot in 0..16 {
-            let entry = &data[slot * 32..slot * 32 + 32];
-            if entry[0] == 0 { return None; }
-            if entry[0] == 0xe5 || entry[11] == 0x0f || entry[11] & 0x08 != 0 { continue; }
-            if index == wanted {
-                let mut name = [0u8; 11];
-                name.copy_from_slice(&entry[..11]);
-                return Some(FileEntry {
-                    name,
-                    attributes: entry[11],
-                    first_cluster: u16::from_le_bytes([entry[26], entry[27]]),
-                    size: u32::from_le_bytes([entry[28], entry[29], entry[30], entry[31]]),
-                });
-            }
-            index += 1;
-        }
-    }
-    None
-}
-
-fn file_at_directory(root: RootInfo, directory: u16, wanted: usize) -> Option<FileEntry> {
-    if directory == 0 { return file_at(root, wanted); }
-    let mut cluster = directory;
-    let mut index = 0usize;
-    let limit = (root.volume_end_lba - root.data_lba) / root.sectors_per_cluster;
-    for _ in 0..limit {
-        if !(2..0xff8).contains(&cluster) { return None; }
-        for sector in 0..root.sectors_per_cluster {
-            let mut data = [0u8; 512];
-            let lba = root.data_lba + (cluster as u32 - 2) * root.sectors_per_cluster + sector;
-            if !ata_read_sector(lba, &mut data) { return None; }
-            for slot in 0..16 {
-                let entry = &data[slot * 32..slot * 32 + 32];
-                if entry[0] == 0 { return None; }
-                if entry[0] == b'.' || entry[0] == 0xe5 ||
-                    entry[11] == 0x0f || entry[11] & 0x08 != 0 { continue; }
-                if index == wanted {
-                    let mut name = [0u8; 11];
-                    name.copy_from_slice(&entry[..11]);
-                    return Some(FileEntry {
-                        name,
-                        attributes: entry[11],
-                        first_cluster: u16::from_le_bytes([entry[26], entry[27]]),
-                        size: u32::from_le_bytes([entry[28], entry[29], entry[30], entry[31]]),
-                    });
-                }
-                index += 1;
-            }
-        }
-        cluster = fat12_next(root, cluster)?;
-    }
-    None
-}
-
-fn directory_count(root: RootInfo, directory: u16) -> usize {
-    if directory == 0 { return root.entries; }
-    let mut count = 0usize;
-    while file_at_directory(root, directory, count).is_some() { count += 1; }
-    count
-}
-
-fn find_file(root: RootInfo, name: &[u8; 11]) -> Option<FileEntry> {
-    for index in 0..root.entries {
-        let file = file_at(root, index)?;
-        if &file.name == name { return Some(file); }
-    }
-    None
-}
-
-fn native_program_at(root: RootInfo, wanted: usize) -> Option<FileEntry> {
-    let mut found = 0usize;
-    for index in 0..root.entries {
-        let file = file_at(root, index)?;
-        if &file.name[8..11] != b"AIS" || file.size < 17 || file.size > 4096 {
-            continue;
-        }
-        let mut header = [0u8; 8];
-        if read_file(root, file, &mut header) != 8 || &header != AIS64_MAGIC {
-            continue;
-        }
-        if found == wanted { return Some(file); }
-        found += 1;
-    }
-    None
-}
-
-fn native_program_count(root: RootInfo) -> usize {
-    let mut count = 0;
-    while native_program_at(root, count).is_some() { count += 1; }
-    count
-}
-
-fn fat12_next(root: RootInfo, cluster: u16) -> Option<u16> {
-    let offset = cluster as u32 * 3 / 2;
-    let mut data = [0u8; 512];
-    if !ata_read_sector(root.fat_lba + offset / 512, &mut data) { return None; }
-    let pos = (offset % 512) as usize;
-    let low = data[pos];
-    let high = if pos == 511 {
-        if !ata_read_sector(root.fat_lba + offset / 512 + 1, &mut data) { return None; }
-        data[0]
-    } else { data[pos + 1] };
-    let pair = u16::from_le_bytes([low, high]);
-    Some(if cluster & 1 == 0 { pair & 0x0fff } else { pair >> 4 })
-}
-
-fn read_file(root: RootInfo, file: FileEntry, output: &mut [u8]) -> usize {
-    let mut cluster = file.first_cluster;
-    let mut total = 0usize;
-    let limit = (file.size as usize).min(output.len());
-    while total < limit && (2..0xff8).contains(&cluster) {
-        for sector in 0..root.sectors_per_cluster {
-            if total >= limit { break; }
-            let mut data = [0u8; 512];
-            let lba = root.data_lba + (cluster as u32 - 2) * root.sectors_per_cluster + sector;
-            if !ata_read_sector(lba, &mut data) { return total; }
-            let n = (limit - total).min(512);
-            output[total..total + n].copy_from_slice(&data[..n]);
-            total += n;
-        }
-        cluster = match fat12_next(root, cluster) { Some(next) => next, None => break };
-    }
-    total
-}
-
-fn fat12_set(root: RootInfo, cluster: u16, value: u16) -> bool {
-    let offset = cluster as u32 * 3 / 2;
-    let sector = offset / 512;
-    let pos = (offset % 512) as usize;
-    for copy in 0..root.fat_count {
-        let lba = root.fat_lba + copy * root.fat_size + sector;
-        let mut data = [0u8; 512];
-        if !ata_read_sector(lba, &mut data) { return false; }
-        let mut next = [0u8; 512];
-        if pos == 511 && !ata_read_sector(lba + 1, &mut next) { return false; }
-        let high = if pos == 511 { next[0] } else { data[pos + 1] };
-        if cluster & 1 == 0 {
-            data[pos] = value as u8;
-            let updated = (high & 0xf0) | ((value >> 8) as u8 & 0x0f);
-            if pos == 511 { next[0] = updated; } else { data[pos + 1] = updated; }
-        } else {
-            data[pos] = (data[pos] & 0x0f) | ((value << 4) as u8 & 0xf0);
-            if pos == 511 { next[0] = (value >> 4) as u8; }
-            else { data[pos + 1] = (value >> 4) as u8; }
-        }
-        if !ata_write_sector(lba, &data) { return false; }
-        if pos == 511 && !ata_write_sector(lba + 1, &next) { return false; }
-    }
-    true
-}
-
-fn save_text(root: RootInfo, name: &[u8; 11], content: &[u8]) -> bool {
-    if content.len() > 4096 || root.sectors_per_cluster != 1 { return false; }
-    let existing = find_file(root, name);
-    let required = content.len().max(1).div_ceil(512);
-    let clusters = (root.volume_end_lba - root.data_lba) / root.sectors_per_cluster;
-    let mut chain = [0u16; 8];
-    let mut allocated = 0usize;
-    for candidate in 2..clusters + 2 {
-        if allocated == required { break; }
-        if fat12_next(root, candidate as u16) == Some(0) {
-            chain[allocated] = candidate as u16;
-            allocated += 1;
-        }
-    }
-    if allocated != required { return false; }
-    for index in 0..required {
-        let mut data = [0u8; 512];
-        let start = index * 512;
-        let end = content.len().min(start + 512);
-        if end > start { data[..end - start].copy_from_slice(&content[start..end]); }
-        let lba = root.data_lba + (chain[index] as u32 - 2) * root.sectors_per_cluster;
-        if !ata_write_sector(lba, &data) { return false; }
-    }
-    for index in 0..required {
-        let next = if index + 1 == required { 0x0fff } else { chain[index + 1] };
-        if !fat12_set(root, chain[index], next) { return false; }
-    }
-    for sector in 0..root.sectors {
-        let lba = root.lba + sector;
-        let mut directory = [0u8; 512];
-        if !ata_read_sector(lba, &mut directory) { return false; }
-        for slot in 0..16 {
-            let at = slot * 32;
-            let entry = &mut directory[at..at + 32];
-            if &entry[..11] == name || (existing.is_none() && (entry[0] == 0 || entry[0] == 0xe5)) {
-                entry[..11].copy_from_slice(name);
-                entry[11] = 0x20;
-                entry[26..28].copy_from_slice(&chain[0].to_le_bytes());
-                entry[28..32].copy_from_slice(&(content.len() as u32).to_le_bytes());
-                if !ata_write_sector(lba, &directory) { return false; }
-                if let Some(old) = existing {
-                    let mut current = old.first_cluster;
-                    for _ in 0..clusters {
-                        if !(2..0xff8).contains(&current) { break; }
-                        let next = fat12_next(root, current).unwrap_or(0x0fff);
-                        if !fat12_set(root, current, 0) { return false; }
-                        current = next;
-                    }
-                }
-                return true;
-            }
-        }
-    }
-    false
 }
 
 struct FrameAllocator<'a> {
@@ -1311,6 +1251,35 @@ impl<'a> FrameAllocator<'a> {
                 self.remaining -= 1;
                 unsafe { write_bytes(page as *mut u8, 0, 4096) };
                 return Some(page);
+            }
+            let offset = self.descriptor.checked_mul(self.info.descriptor_size)?;
+            if offset.checked_add(40)? > self.info.memory_map_size {
+                return None;
+            }
+            self.descriptor += 1;
+            let base = unsafe { self.info.memory_map.add(offset) };
+            let kind = unsafe { read_unaligned(base as *const u32) };
+            let address = unsafe { read_unaligned(base.add(8) as *const u64) };
+            let pages = unsafe { read_unaligned(base.add(24) as *const u64) };
+            if kind == 7 && address >= 0x100000 && address < 0x1_0000_0000 {
+                self.next = address;
+                self.remaining = pages.min((0x1_0000_0000 - address) / 4096);
+            }
+        }
+    }
+
+    fn allocate_contiguous(&mut self, count: usize) -> Option<u64> {
+        if count == 0 {
+            return None;
+        }
+        let needed = count as u64;
+        loop {
+            if self.remaining >= needed {
+                let base = self.next;
+                self.next += needed * 4096;
+                self.remaining -= needed;
+                unsafe { write_bytes(base as *mut u8, 0, count * 4096) };
+                return Some(base);
             }
             let offset = self.descriptor.checked_mul(self.info.descriptor_size)?;
             if offset.checked_add(40)? > self.info.memory_map_size {
@@ -1392,6 +1361,31 @@ const APP_COLOURS: [[u8; 3]; 8] = [
     [74, 185, 207], [132, 115, 226], [224, 99, 118], [78, 122, 230],
 ];
 
+fn system_power_off() -> ! {
+    serial_write(b"AOS power off requested\r\n");
+    unsafe { asm!("cli") };
+    outw(0x604, 0x2000);  // QEMU ACPI shutdown
+    outw(0xb004, 0x2000); // Bochs/older QEMU shutdown
+    loop { unsafe { asm!("hlt") }; }
+}
+
+fn system_restart() -> ! {
+    serial_write(b"AOS restart requested\r\n");
+    unsafe { asm!("cli") };
+    // Full PCI/PIIX hard platform reset: resets CPU, PIC, PIT, VGA, ATA, and UEFI cleanly.
+    outb(0xcf9, 0x02);
+    outb(0xcf9, 0x06);
+    // Fallback 1: 8042 keyboard controller reset pulse.
+    let _ = ps2_write(0x64, 0xfe);
+    // Fallback 2: intentional triple fault with zero-length IDT.
+    let null_idt = IdtPointer { limit: 0, base: 0 };
+    unsafe {
+        asm!("lidt [{}]", in(reg) &null_idt, options(readonly, nostack));
+        asm!("int3");
+    }
+    loop { unsafe { asm!("hlt") }; }
+}
+
 fn render_desktop(info: &BootInfo, disk: Option<RootInfo>) {
     paint_wallpaper(info);
     render_window(info, 0, disk, 0, 0);
@@ -1404,14 +1398,20 @@ fn paint_wallpaper(info: &BootInfo) {
 }
 
 fn render_top_bar(info: &BootInfo) {
-    fill_rect(info, 0, 0, info.width, 44, [235, 242, 255]);
-    fill_rect(info, 0, 43, info.width, 1, [215, 226, 247]);
-    draw_text(info, 20, 4, "AOS", 2, [219, 54, 76]);
+    paint_wallpaper_region(info, 0, 0, info.width, 44);
+    frosted_glass_rounded_rect(info, 0, 0, info.width, 44, 0, [242, 247, 255], 195, 8);
+    blend_hline(info, 0, 43, info.width, [255, 255, 255], 150);
+    draw_text(info, 20, 4, "AOS", 2, [52, 70, 168]);
     fill_rect(info, 80, 12, 1, 20, [194, 208, 232]);
     let label = if WINDOW_VISIBLE.load(Ordering::Relaxed) {
         LABELS[SHELL_ACTIVE.load(Ordering::Relaxed)]
     } else { "Desktop" };
     draw_text(info, 101, 4, label, 2, [46, 64, 100]);
+    const HINTS: &str = "Win: Start   Left/Right: apps   Enter: open";
+    let hints_x = info.width.saturating_sub(text_width(HINTS, 1) + 24);
+    if hints_x > 101 + text_width(label, 2) + 24 {
+        draw_text(info, hints_x, 14, HINTS, 1, [89, 111, 152]);
+    }
 }
 
 fn wallpaper_colour(w: i64, h: i64, x: i64, y: i64) -> [u8; 3] {
@@ -1436,11 +1436,27 @@ fn wallpaper_colour(w: i64, h: i64, x: i64, y: i64) -> [u8; 3] {
 
 fn paint_wallpaper_region(info: &BootInfo, x: usize, y: usize,
                           width: usize, height: usize) {
+    let x1 = x.saturating_add(width).min(info.width);
+    let y1 = y.saturating_add(height).min(info.height);
+    if x >= x1 || y >= y1 { return; }
+    let copy_w = x1 - x;
+    let wp = WALLPAPER_PTR.load(Ordering::Relaxed) as *const u32;
+    let bb = BACKBUFFER_PTR.load(Ordering::Relaxed) as *mut u32;
+    if !wp.is_null() && !bb.is_null() {
+        for py in y..y1 {
+            let off = py * info.width + x;
+            unsafe {
+                copy_nonoverlapping(wp.add(off), bb.add(off), copy_w);
+            }
+        }
+        mark_dirty(x, y, copy_w, y1 - y);
+        return;
+    }
     let w = info.width as i64;
     let h = info.height as i64;
     if w == 0 || h == 0 { return; }
-    for py in y..y.saturating_add(height).min(info.height) {
-        for px in x..x.saturating_add(width).min(info.width) {
+    for py in y..y1 {
+        for px in x..x1 {
             put_pixel(info, px, py, wallpaper_colour(w, h, px as i64, py as i64));
         }
     }
@@ -1460,13 +1476,21 @@ fn render_window(info: &BootInfo, active: usize, disk: Option<RootInfo>,
     WINDOW_VISIBLE.store(true, Ordering::Relaxed);
     SHELL_ACTIVE.store(active, Ordering::Relaxed);
     let (x, y, width, height) = window_rect(info);
-    paint_wallpaper_region(info, x.saturating_sub(20), y.saturating_sub(20),
-                           width + 40, height + 42);
-    let radius = if WINDOW_MAXIMIZED.load(Ordering::Relaxed) { 0 } else { 18 };
-    rounded_rect(info, x.saturating_sub(16), y.saturating_sub(8), width + 32, height + 28,
-                 28, [15, 28, 71], 24);
-    rounded_rect(info, x.saturating_sub(7), y.saturating_sub(3), width + 14, height + 15,
-                 23, [16, 33, 75], 25);
+    let maximized = WINDOW_MAXIMIZED.load(Ordering::Relaxed);
+    if !maximized {
+        paint_wallpaper_region(info, x.saturating_sub(24), y.saturating_sub(20),
+                               width + 48, height + 50);
+        // Smooth 4-layer feathered drop shadow.
+        rounded_rect(info, x.saturating_sub(20), y.saturating_sub(6), width + 40, height + 36,
+                     32, [12, 22, 58], 14);
+        rounded_rect(info, x.saturating_sub(14), y.saturating_sub(3), width + 28, height + 26,
+                     27, [14, 26, 66], 18);
+        rounded_rect(info, x.saturating_sub(8), y, width + 16, height + 16,
+                     23, [15, 30, 72], 22);
+        rounded_rect(info, x.saturating_sub(3), y + 2, width + 6, height + 8,
+                     20, [16, 33, 75], 24);
+    }
+    let radius = if maximized { 0 } else { 18 };
     rounded_rect(info, x, y, width, height, radius, [248, 250, 255], 255);
     rounded_rect(info, x + 1, y + 1, width - 2, 48,
                  radius, [235, 242, 252], 255);
@@ -1475,19 +1499,48 @@ fn render_window(info: &BootInfo, active: usize, disk: Option<RootInfo>,
     draw_text(info, x + 24, y + 9, LABELS[active], 2, [31, 48, 83]);
     render_window_controls(info, x + width - 8 - 3 * WINDOW_BUTTON_WIDTH, y);
     if active == 0 {
-        draw_file_list(info, x + 32, y + 80, disk, selection, directory);
+        render_file_listing(info, disk, selection, directory);
     } else if active == 2 {
         draw_text(info, x + 32, y + 88, "AOS SYSTEM", 2, [28, 52, 105]);
         draw_text(info, x + 32, y + 132, "CPU: x86-64 long mode", 2, [49, 68, 105]);
-        draw_text(info, x + 32, y + 162, "Graphics: linear 32-bit framebuffer", 2, [49, 68, 105]);
-        draw_text(info, x + 32, y + 192, "Resolution (hex):", 2, [49, 68, 105]);
-        draw_hex_u32(info, x + 320, y + 192, info.width as u32);
+        draw_text(info, x + 32, y + 162, "Graphics: 32-bit RAM compositor + frosted glass", 2, [49, 68, 105]);
+        draw_text(info, x + 32, y + 192, "Resolution:", 2, [49, 68, 105]);
+        draw_resolution(info, x + 178, y + 192, info.width as u32, info.height as u32);
         draw_text(info, x + 32, y + 222, "Storage: ATA PIO / FAT12", 2, [49, 68, 105]);
         draw_text(info, x + 32, y + 252, "Timer: PIT at about 100 Hz", 2, [49, 68, 105]);
     } else if active == 6 {
-        draw_text(info, x + 32, y + 88, "SHUT DOWN AOS", 2, [28, 52, 105]);
-        draw_text(info, x + 32, y + 130, "Press Enter again to power off.", 2, [49, 68, 105]);
-        draw_text(info, x + 32, y + 158, "Press Esc to return to Files.", 2, [49, 68, 105]);
+        draw_text(info, x + 32, y + 84, "POWER OPTIONS", 2, [28, 52, 105]);
+        draw_text(info, x + 32, y + 114, "Choose an action below, or press Enter (Power Off), R (Restart), Esc (Cancel).", 1, [76, 96, 132]);
+        let cards_w = 3 * 164 + 2 * 24;
+        let sx = x + (width.saturating_sub(cards_w)) / 2;
+        let cy = y + 152;
+        // Card 1: Shut Down
+        rounded_rect(info, sx, cy, 164, 148, 16, [252, 236, 239], 255);
+        rounded_rect(info, sx + 56, cy + 26, 52, 52, 16, [224, 72, 92], 255);
+        draw_app_symbol(info, 6, sx + 58, cy + 28, [224, 72, 92]);
+        draw_text(info, sx + 34, cy + 92, "Shut Down", 2, [152, 34, 52]);
+        draw_text(info, sx + 48, cy + 122, "Enter key", 1, [145, 86, 98]);
+        // Card 2: Restart
+        let rx = sx + 188;
+        rounded_rect(info, rx, cy, 164, 148, 16, [232, 243, 255], 255);
+        rounded_rect(info, rx + 56, cy + 26, 52, 52, 16, [44, 136, 238], 255);
+        circle(info, rx + 82, cy + 52, 13, [255, 255, 255], 255);
+        circle(info, rx + 82, cy + 52, 9, [44, 136, 238], 255);
+        fill_rect(info, rx + 82, cy + 38, 14, 12, [44, 136, 238]);
+        fill_rect(info, rx + 82, cy + 37, 10, 4, [255, 255, 255]);
+        fill_rect(info, rx + 88, cy + 37, 4, 10, [255, 255, 255]);
+        draw_text(info, rx + 46, cy + 92, "Restart", 2, [28, 76, 152]);
+        draw_text(info, rx + 62, cy + 122, "R key", 1, [82, 112, 156]);
+        // Card 3: Cancel
+        let cx = sx + 376;
+        rounded_rect(info, cx, cy, 164, 148, 16, [238, 242, 250], 255);
+        rounded_rect(info, cx + 56, cy + 26, 52, 52, 16, [118, 136, 168], 255);
+        for step in 0..16 {
+            fill_rect(info, cx + 74 + step, cy + 44 + step, 2, 2, [255, 255, 255]);
+            fill_rect(info, cx + 90 - step, cy + 44 + step, 2, 2, [255, 255, 255]);
+        }
+        draw_text(info, cx + 48, cy + 92, "Cancel", 2, [49, 66, 98]);
+        draw_text(info, cx + 56, cy + 122, "Esc key", 1, [96, 112, 142]);
     } else if active == 5 {
         draw_text(info, x + 32, y + 88, "NATIVE 64-BIT PROGRAMS", 2, [28, 52, 105]);
         draw_text(info, x + 32, y + 132, "Up/Down: select   Enter: run", 2, [49, 68, 105]);
@@ -1498,7 +1551,6 @@ fn render_window(info: &BootInfo, active: usize, disk: Option<RootInfo>,
         draw_text(info, x + 32, y + 130, "UEFI boot services have exited.", 2, [49, 68, 105]);
         draw_text(info, x + 32, y + 158, "Framebuffer and input run in the kernel.", 2, [49, 68, 105]);
     }
-    draw_text(info, x + 32, y + height - 58, "Windows key: Start   Left/Right: apps   Enter: open", 1, [65, 87, 125]);
     render_taskbar(info, active);
     render_top_bar(info);
 }
@@ -1531,18 +1583,62 @@ fn render_program_output(info: &BootInfo, output: &[u8]) {
     }
 }
 
-fn draw_file_list(info: &BootInfo, x: usize, y: usize,
+fn draw_file_list(info: &BootInfo, x: usize, y: usize, width: usize, height: usize,
                   disk: Option<RootInfo>, selection: usize, directory: u16) {
-    draw_text(info, x, y, if directory == 0 { "AOS FAT12 FILES" }
-              else { "FOLDER - ESC GOES BACK" }, 2, [28, 52, 105]);
+    // Clean modern toolbar: [< Back] + [Home / Folder] breadcrumb pill
+    let can_back = directory != 0;
+    rounded_rect(info, x + 22, y + 60, 72, 28, 12,
+                 if can_back { [224, 236, 255] } else { [237, 241, 249] }, 255);
+    draw_text(info, x + 32, y + 64, "< Back", 1,
+              if can_back { [36, 86, 178] } else { [152, 166, 190] });
+
+    let crumb_x = x + 104;
+    let crumb_w = width.saturating_sub(126);
+    rounded_rect(info, crumb_x, y + 60, crumb_w, 28, 12, [238, 243, 252], 255);
+    draw_text(info, crumb_x + 14, y + 64,
+              if directory == 0 { "Home" } else { "Home  /  Folder" }, 1, [48, 68, 106]);
+
+    // Subtle column header
+    draw_text(info, x + 58, y + 98, "Name", 1, [118, 134, 162]);
+    draw_text(info, x + width.saturating_sub(196), y + 98, "Size", 1, [118, 134, 162]);
+    fill_rect(info, x + 22, y + 116, width.saturating_sub(44), 1, [224, 232, 245]);
+
     let Some(root) = disk else {
-        draw_text(info, x, y + 36, "No IDE volume found", 2, [135, 46, 65]);
+        draw_text(info, x + 32, y + 132, "No storage volume found", 2, [145, 52, 70]);
         return;
     };
-    let first = selection.saturating_sub(10);
-    for row in 0..12 {
+
+    let max_rows = height.saturating_sub(156) / 34;
+    let first = selection.saturating_sub(max_rows.saturating_sub(1).min(7));
+    let row_w = width.saturating_sub(44);
+    for row in 0..max_rows.min(10) {
         let index = first + row;
         let Some(file) = file_at_directory(root, directory, index) else { break };
+        let ry = y + 120 + row * 34;
+        let is_dir = file.attributes & 0x10 != 0;
+        let is_ais = &file.name[8..11] == b"AIS";
+
+        if index == selection {
+            rounded_rect(info, x + 22, ry, row_w, 30, 10, [219, 234, 254], 255);
+        }
+
+        // Crisp mini icon per item type
+        let ix = x + 32;
+        let iy = ry + 6;
+        if is_dir {
+            rounded_rect(info, ix, iy + 2, 9, 5, 2, [78, 152, 245], 255);
+            rounded_rect(info, ix, iy + 5, 18, 12, 3, [64, 140, 240], 255);
+        } else if is_ais {
+            rounded_rect(info, ix + 1, iy + 1, 16, 16, 4, [132, 115, 226], 255);
+            rounded_rect(info, ix + 5, iy + 5, 8, 8, 2, [255, 255, 255], 235);
+        } else {
+            rounded_rect(info, ix + 2, iy, 14, 18, 3, [255, 255, 255], 255);
+            stroke_rect(info, ix + 2, iy, 14, 18, [160, 178, 210]);
+            fill_rect(info, ix + 5, iy + 5, 8, 2, [140, 162, 200]);
+            fill_rect(info, ix + 5, iy + 9, 8, 2, [140, 162, 200]);
+            fill_rect(info, ix + 5, iy + 13, 5, 2, [140, 162, 200]);
+        }
+
         let mut filename = [0u8; 13];
         let mut len = 0usize;
         for &letter in &file.name[..8] {
@@ -1555,14 +1651,19 @@ fn draw_file_list(info: &BootInfo, x: usize, y: usize,
             }
         }
         let name = core::str::from_utf8(&filename[..len]).unwrap_or("FILE");
-        if index == selection {
-            fill_rect(info, x, y + 32 + row * 24, 470, 23, [215, 232, 253]);
-        }
-        draw_text(info, x + 8, y + 36 + row * 24, name, 2, [37, 56, 98]);
-        if file.attributes & 0x10 != 0 {
-            draw_text(info, x + 296, y + 36 + row * 24, "<DIR>", 1, [100, 119, 153]);
+        draw_text(info, x + 58, ry + 6, name, 1, [33, 50, 86]);
+
+        let size_x = x + width.saturating_sub(196);
+        if is_dir {
+            draw_text(info, size_x, ry + 6, "Folder", 1, [96, 116, 152]);
         } else {
-            draw_hex_u32(info, x + 296, y + 36 + row * 24, file.size);
+            draw_size_bytes(info, size_x, ry + 6, file.size);
+        }
+
+        if index == selection && (is_dir || &file.name[8..11] == b"TXT") {
+            let ox = x + width.saturating_sub(88);
+            rounded_rect(info, ox, ry + 4, 56, 22, 8, [64, 138, 240], 255);
+            draw_text(info, ox + 11, ry + 5, "Open", 1, [255, 255, 255]);
         }
     }
 }
@@ -1570,13 +1671,22 @@ fn draw_file_list(info: &BootInfo, x: usize, y: usize,
 fn render_file_listing(info: &BootInfo, disk: Option<RootInfo>,
                        selection: usize, directory: u16) {
     let (x, y, width, height) = window_rect(info);
-    fill_rect(info, x + 16, y + 64, width - 32, height - 120, [245, 248, 255]);
-    draw_file_list(info, x + 32, y + 80, disk, selection, directory);
+    let radius = if WINDOW_MAXIMIZED.load(Ordering::Relaxed) { 0 } else { 16 };
+    rounded_rect(info, x + 2, y + 50, width - 4, height - 52, radius, [248, 250, 255], 255);
+    fill_rect(info, x + 2, y + 50, width - 4, 24, [248, 250, 255]);
+    draw_file_list(info, x, y, width, height, disk, selection, directory);
 }
 
 fn render_file_view(info: &BootInfo, file: FileEntry, data: &[u8]) {
     let (x, y, width, height) = window_rect(info);
-    fill_rect(info, x + 16, y + 64, width - 32, height - 120, [245, 248, 255]);
+    let radius = if WINDOW_MAXIMIZED.load(Ordering::Relaxed) { 0 } else { 16 };
+    rounded_rect(info, x + 2, y + 50, width - 4, height - 52, radius, [244, 248, 255], 255);
+    fill_rect(info, x + 2, y + 50, width - 4, 24, [244, 248, 255]);
+
+    // Clean top bar with clickable "< Back" pill and filename breadcrumb
+    rounded_rect(info, x + 22, y + 60, 72, 28, 12, [224, 236, 255], 255);
+    draw_text(info, x + 32, y + 64, "< Back", 1, [36, 86, 178]);
+
     let mut name = [0u8; 13];
     let mut len = 0usize;
     for &letter in &file.name[..8] {
@@ -1586,34 +1696,29 @@ fn render_file_view(info: &BootInfo, file: FileEntry, data: &[u8]) {
     for &letter in &file.name[8..11] {
         if letter != b' ' { name[len] = letter; len += 1; }
     }
-    draw_text(info, x + 32, y + 72,
-              core::str::from_utf8(&name[..len]).unwrap_or("TEXT"), 2, [28, 52, 105]);
+    rounded_rect(info, x + 104, y + 60, width.saturating_sub(126), 28, 12, [238, 243, 252], 255);
+    draw_text(info, x + 118, y + 64,
+              core::str::from_utf8(&name[..len]).unwrap_or("TEXT"), 1, [36, 56, 96]);
+
+    // Paper card for document text
+    rounded_rect(info, x + 22, y + 98, width.saturating_sub(44), height.saturating_sub(116),
+                 12, [255, 255, 255], 255);
     let mut column_px = 0usize;
     let mut row = 0usize;
+    let max_rows = height.saturating_sub(148) / 18;
     for &byte in data {
         if byte == b'\r' { continue; }
         if byte == b'\n' { column_px = 0; row += 1; continue; }
-        if row >= 20 { break; }
-        if column_px >= width - 80 { column_px = 0; row += 1; }
+        if row >= max_rows { break; }
+        if column_px >= width.saturating_sub(96) { column_px = 0; row += 1; }
         if (32..=126).contains(&byte) {
             let letter = [byte];
             if let Ok(text) = core::str::from_utf8(&letter) {
-                draw_text(info, x + 32 + column_px, y + 110 + row * 16,
+                draw_text(info, x + 38 + column_px, y + 114 + row * 18,
                           text, 1, [37, 56, 98]);
             }
             column_px += char_advance(byte, 1);
         }
-    }
-}
-
-fn draw_hex_u32(info: &BootInfo, x: usize, y: usize, number: u32) {
-    let mut digits = [b'0'; 8];
-    for i in 0..8 {
-        let value = ((number >> ((7 - i) * 4)) & 15) as u8;
-        digits[i] = if value < 10 { b'0' + value } else { b'A' + value - 10 };
-    }
-    if let Ok(text) = core::str::from_utf8(&digits) {
-        draw_text(info, x, y, text, 2, [100, 119, 153]);
     }
 }
 
@@ -1675,36 +1780,188 @@ fn render_write(info: &BootInfo, text: &[u8], cursor: usize, saved: bool) {
               1, [65, 87, 125]);
 }
 
-fn scan_to_ascii(scan: u8, shift: bool) -> Option<u8> {
-    let letter = match scan {
-        0x02 => b'1', 0x03 => b'2', 0x04 => b'3', 0x05 => b'4',
-        0x06 => b'5', 0x07 => b'6', 0x08 => b'7', 0x09 => b'8',
-        0x0a => b'9', 0x0b => b'0', 0x0c => b'-', 0x0d => b'=',
-        0x10 => b'q', 0x11 => b'w', 0x12 => b'e', 0x13 => b'r',
-        0x14 => b't', 0x15 => b'y', 0x16 => b'u', 0x17 => b'i',
-        0x18 => b'o', 0x19 => b'p', 0x1e => b'a', 0x1f => b's',
-        0x20 => b'd', 0x21 => b'f', 0x22 => b'g', 0x23 => b'h',
-        0x24 => b'j', 0x25 => b'k', 0x26 => b'l', 0x2c => b'z',
-        0x2d => b'x', 0x2e => b'c', 0x2f => b'v', 0x30 => b'b',
-        0x31 => b'n', 0x32 => b'm', 0x33 => b',', 0x34 => b'.',
-        0x35 => b'/', 0x39 => b' ',
-        _ => return None,
-    };
-    Some(if shift && letter.is_ascii_lowercase() { letter.to_ascii_uppercase() }
-         else { letter })
+fn format_u32(mut n: u32, buf: &mut [u8; 16]) -> usize {
+    if n == 0 {
+        buf[0] = b'0';
+        return 1;
+    }
+    let mut tmp = [0u8; 16];
+    let mut len = 0usize;
+    while n > 0 && len < 16 {
+        tmp[len] = b'0' + (n % 10) as u8;
+        n /= 10;
+        len += 1;
+    }
+    for i in 0..len {
+        buf[i] = tmp[len - 1 - i];
+    }
+    len
 }
 
-fn terminal_command(disk: Option<RootInfo>, line: &[u8], output: &mut [u8]) -> usize {
-    if line == b"help" {
-        return copy_output(output, b"help  dir  type NAME  ver  mem\nEsc returns to Files");
+fn draw_size_bytes(info: &BootInfo, x: usize, y: usize, size: u32) {
+    let mut out = [0u8; 20];
+    let mut tmp = [0u8; 16];
+    let len = if size >= 1024 {
+        let kb = size / 1024;
+        let tenth = ((size % 1024) * 10) / 1024;
+        let n = format_u32(kb, &mut tmp);
+        out[..n].copy_from_slice(&tmp[..n]);
+        out[n] = b'.';
+        out[n + 1] = b'0' + tenth as u8;
+        out[n + 2] = b' ';
+        out[n + 3] = b'K';
+        out[n + 4] = b'B';
+        n + 5
+    } else {
+        let n = format_u32(size, &mut tmp);
+        out[..n].copy_from_slice(&tmp[..n]);
+        out[n] = b' ';
+        out[n + 1] = b'B';
+        n + 2
+    };
+    if let Ok(text) = core::str::from_utf8(&out[..len]) {
+        draw_text(info, x, y, text, 1, [100, 119, 153]);
     }
-    if line == b"ver" {
-        return copy_output(output, b"AOS - x86-64 UEFI kernel preview");
+}
+
+fn draw_resolution(info: &BootInfo, x: usize, y: usize, w: u32, h: u32) {
+    let mut out = [0u8; 32];
+    let mut tmp = [0u8; 16];
+    let nw = format_u32(w, &mut tmp);
+    out[..nw].copy_from_slice(&tmp[..nw]);
+    out[nw..nw + 3].copy_from_slice(b" x ");
+    let nh = format_u32(h, &mut tmp);
+    out[nw + 3..nw + 3 + nh].copy_from_slice(&tmp[..nh]);
+    if let Ok(text) = core::str::from_utf8(&out[..nw + 3 + nh]) {
+        draw_text(info, x, y, text, 2, [49, 68, 105]);
+    }
+}
+
+fn scan_to_ascii(scan: u8, shift: bool) -> Option<u8> {
+    let ch = if shift {
+        match scan {
+            0x02 => b'!', 0x03 => b'@', 0x04 => b'#', 0x05 => b'$',
+            0x06 => b'%', 0x07 => b'^', 0x08 => b'&', 0x09 => b'*',
+            0x0a => b'(', 0x0b => b')', 0x0c => b'_', 0x0d => b'+',
+            0x10 => b'Q', 0x11 => b'W', 0x12 => b'E', 0x13 => b'R',
+            0x14 => b'T', 0x15 => b'Y', 0x16 => b'U', 0x17 => b'I',
+            0x18 => b'O', 0x19 => b'P', 0x1a => b'{', 0x1b => b'}',
+            0x1e => b'A', 0x1f => b'S', 0x20 => b'D', 0x21 => b'F',
+            0x22 => b'G', 0x23 => b'H', 0x24 => b'J', 0x25 => b'K',
+            0x26 => b'L', 0x27 => b':', 0x28 => b'"', 0x29 => b'~',
+            0x2b => b'|', 0x2c => b'Z', 0x2d => b'X', 0x2e => b'C',
+            0x2f => b'V', 0x30 => b'B', 0x31 => b'N', 0x32 => b'M',
+            0x33 => b'<', 0x34 => b'>', 0x35 => b'?', 0x39 => b' ',
+            _ => return None,
+        }
+    } else {
+        match scan {
+            0x02 => b'1', 0x03 => b'2', 0x04 => b'3', 0x05 => b'4',
+            0x06 => b'5', 0x07 => b'6', 0x08 => b'7', 0x09 => b'8',
+            0x0a => b'9', 0x0b => b'0', 0x0c => b'-', 0x0d => b'=',
+            0x10 => b'q', 0x11 => b'w', 0x12 => b'e', 0x13 => b'r',
+            0x14 => b't', 0x15 => b'y', 0x16 => b'u', 0x17 => b'i',
+            0x18 => b'o', 0x19 => b'p', 0x1a => b'[', 0x1b => b']',
+            0x1e => b'a', 0x1f => b's', 0x20 => b'd', 0x21 => b'f',
+            0x22 => b'g', 0x23 => b'h', 0x24 => b'j', 0x25 => b'k',
+            0x26 => b'l', 0x27 => b';', 0x28 => b'\'', 0x29 => b'`',
+            0x2b => b'\\', 0x2c => b'z', 0x2d => b'x', 0x2e => b'c',
+            0x2f => b'v', 0x30 => b'b', 0x31 => b'n', 0x32 => b'm',
+            0x33 => b',', 0x34 => b'.', 0x35 => b'/', 0x39 => b' ',
+            _ => return None,
+        }
+    };
+    Some(ch)
+}
+
+fn terminal_append(buf: &mut [u8], len: &mut usize, data: &[u8]) {
+    if data.len() >= buf.len() {
+        let start = data.len() - buf.len();
+        buf.copy_from_slice(&data[start..]);
+        *len = buf.len();
+        return;
+    }
+    if *len + data.len() > buf.len() {
+        let drop_need = *len + data.len() - buf.len();
+        let mut cut = drop_need;
+        while cut < *len && buf[cut] != b'\n' {
+            cut += 1;
+        }
+        if cut < *len {
+            cut += 1;
+        } else {
+            cut = drop_need;
+        }
+        buf.copy_within(cut..*len, 0);
+        *len -= cut;
+    }
+    buf[*len..*len + data.len()].copy_from_slice(data);
+    *len += data.len();
+}
+
+fn terminal_command(disk: Option<RootInfo>, info: &BootInfo, line: &[u8], output: &mut [u8]) -> usize {
+    if line == b"help" {
+        return copy_output(
+            output,
+            b"Commands: ls, cat FILE, clear, pwd, whoami, uname, echo TEXT,\n          date, uptime, neofetch, mem, ver, reboot, poweroff",
+        );
+    }
+    if line == b"ver" || line == b"uname" || line == b"uname -a" {
+        return copy_output(output, b"AOS 0.1.0 x86_64 UEFI freestanding-rust");
+    }
+    if line == b"whoami" {
+        return copy_output(output, b"user");
+    }
+    if line == b"pwd" {
+        return copy_output(output, b"/home/user");
     }
     if line == b"mem" {
-        return copy_output(output, b"Own page tables and PIT timer are active.");
+        return copy_output(output, b"Identity paging (4 GB), RAM compositor, Ring-3 AIS64 active.");
     }
-    if line == b"dir" {
+    if let Some(rest) = line.strip_prefix(b"echo ") {
+        return copy_output(output, rest);
+    }
+    if line == b"echo" {
+        return 0;
+    }
+    if line == b"uptime" {
+        let secs = (TICKS.load(Ordering::Relaxed) / 100) as u32;
+        let mut tmp = [0u8; 16];
+        let n = format_u32(secs, &mut tmp);
+        let mut len = 0usize;
+        len += copy_output(&mut output[len..], b"up ");
+        len += copy_output(&mut output[len..], &tmp[..n]);
+        len += copy_output(&mut output[len..], b" seconds");
+        return len;
+    }
+    if line == b"date" {
+        let (hour, minute, day, month, year) = read_clock();
+        let text = [
+            b'2', b'0', b'0' + year / 10, b'0' + year % 10, b'-',
+            b'0' + month / 10, b'0' + month % 10, b'-',
+            b'0' + day / 10, b'0' + day % 10, b' ',
+            b'0' + hour / 10, b'0' + hour % 10, b':',
+            b'0' + minute / 10, b'0' + minute % 10,
+        ];
+        return copy_output(output, &text);
+    }
+    if line == b"neofetch" || line == b"fetch" {
+        let mut tmp = [0u8; 16];
+        let mut len = 0usize;
+        len += copy_output(&mut output[len..], b"user@aos\n--------\nOS: AOS 64-bit UEFI (Rust)\nKernel: Freestanding x86_64\nDisplay: ");
+        let nw = format_u32(info.width as u32, &mut tmp);
+        len += copy_output(&mut output[len..], &tmp[..nw]);
+        len += copy_output(&mut output[len..], b"x");
+        let nh = format_u32(info.height as u32, &mut tmp);
+        len += copy_output(&mut output[len..], &tmp[..nh]);
+        len += copy_output(&mut output[len..], b" (32-bit RAM compositor + frosted glass)\nShell: aos-sh\nUptime: ");
+        let secs = (TICKS.load(Ordering::Relaxed) / 100) as u32;
+        let ns = format_u32(secs, &mut tmp);
+        len += copy_output(&mut output[len..], &tmp[..ns]);
+        len += copy_output(&mut output[len..], b"s");
+        return len;
+    }
+    if line == b"dir" || line == b"ls" || line == b"ls -la" || line == b"ls -l" {
         let Some(root) = disk else { return copy_output(output, b"No disk"); };
         let mut length = 0usize;
         for index in 0..root.entries {
@@ -1718,28 +1975,34 @@ fn terminal_command(disk: Option<RootInfo>, line: &[u8], output: &mut [u8]) -> u
                     if byte != b' ' && length < output.len() { output[length] = byte; length += 1; }
                 }
             }
+            if file.attributes & 0x10 != 0 && length < output.len() {
+                output[length] = b'/';
+                length += 1;
+            }
             if length < output.len() { output[length] = b'\n'; length += 1; }
         }
         return length;
     }
-    if line.starts_with(b"type ") {
+    if let Some(arg) = line.strip_prefix(b"type ").or_else(|| line.strip_prefix(b"cat ")) {
         let Some(root) = disk else { return copy_output(output, b"No disk"); };
         let mut name = [b' '; 11];
         let mut part = 0usize;
         let mut index = 0usize;
-        for &byte in &line[5..] {
+        for &byte in arg {
             if byte == b'.' { part = 1; index = 0; continue; }
             let max = if part == 0 { 8 } else { 3 };
-            if index >= max { return copy_output(output, b"Bad file name"); }
+            if index >= max { return copy_output(output, b"cat: invalid file name"); }
             name[part * 8 + index] = byte.to_ascii_uppercase();
             index += 1;
         }
         if let Some(file) = find_file(root, &name) {
             return read_file(root, file, output);
         }
-        return copy_output(output, b"File not found");
+        return copy_output(output, b"cat: No such file or directory");
     }
-    copy_output(output, b"Unknown command. Type help.")
+    let mut len = copy_output(output, b"aos-sh: command not found: ");
+    len += copy_output(&mut output[len..], line);
+    len
 }
 
 fn copy_output(output: &mut [u8], source: &[u8]) -> usize {
@@ -1759,16 +2022,16 @@ fn store_serial_init() {
     outb(PORT + 4, 0x0b);
 }
 
-fn store_byte() -> Option<u8> {
+fn store_byte_timeout(timeout: u64) -> Option<u8> {
     const PORT: u16 = 0x2f8;
     let start = TICKS.load(Ordering::Relaxed);
-    while TICKS.load(Ordering::Relaxed).wrapping_sub(start) < 200 {
+    while TICKS.load(Ordering::Relaxed).wrapping_sub(start) < timeout {
         if inb(PORT + 5) & 1 != 0 { return Some(inb(PORT)); }
     }
     None
 }
 
-fn store_fetch(request: &[u8], output: &mut [u8]) -> Option<usize> {
+fn store_fetch_timeout(request: &[u8], output: &mut [u8], first_timeout: u64) -> Option<usize> {
     const PORT: u16 = 0x2f8;
     while inb(PORT + 5) & 1 != 0 { let _ = inb(PORT); }
     for &byte in request {
@@ -1778,18 +2041,22 @@ fn store_fetch(request: &[u8], output: &mut [u8]) -> Option<usize> {
         }
         outb(PORT, byte);
     }
-    if store_byte()? != b'K' { return None; }
-    let low = store_byte()?;
-    let high = store_byte()?;
+    if store_byte_timeout(first_timeout)? != b'K' { return None; }
+    let low = store_byte_timeout(200)?;
+    let high = store_byte_timeout(200)?;
     let length = u16::from_le_bytes([low, high]) as usize;
     if length > output.len() { return None; }
     let mut sum = 0u16;
     for slot in &mut output[..length] {
-        *slot = store_byte()?;
+        *slot = store_byte_timeout(200)?;
         sum = sum.wrapping_add(*slot as u16);
     }
-    let expected = u16::from_le_bytes([store_byte()?, store_byte()?]);
+    let expected = u16::from_le_bytes([store_byte_timeout(200)?, store_byte_timeout(200)?]);
     (sum == expected).then_some(length)
+}
+
+fn store_fetch(request: &[u8], output: &mut [u8]) -> Option<usize> {
+    store_fetch_timeout(request, output, 200)
 }
 
 fn render_store(info: &BootInfo, catalog: &[u8; 42 * 16], count: usize,
@@ -1823,71 +2090,195 @@ fn render_store(info: &BootInfo, catalog: &[u8; 42 * 16], count: usize,
     }
 }
 
+fn draw_linux_prompt(info: &BootInfo, x: usize, y: usize) -> usize {
+    let mut pen = x;
+    draw_text(info, pen, y, "user@aos", 1, [82, 232, 148]);
+    pen += text_width("user@aos", 1);
+    draw_text(info, pen, y, ":", 1, [160, 176, 204]);
+    pen += text_width(":", 1);
+    draw_text(info, pen, y, "~", 1, [104, 188, 255]);
+    pen += text_width("~", 1);
+    draw_text(info, pen, y, "$ ", 1, [235, 242, 255]);
+    pen += text_width("$ ", 1);
+    pen
+}
+
 fn render_terminal(info: &BootInfo, output: &[u8], input: &[u8]) {
     let (x, y, width, height) = window_rect(info);
-    fill_rect(info, x + 16, y + 64, width - 32, height - 120, [22, 36, 70]);
-    let mut column_px = 0usize;
-    let mut row = 0usize;
-    for &byte in output {
-        if byte == b'\r' { continue; }
-        if byte == b'\n' { column_px = 0; row += 1; continue; }
-        if row >= 19 { break; }
-        if column_px >= width - 80 { column_px = 0; row += 1; }
-        if (32..=126).contains(&byte) {
-            let letter = [byte];
-            if let Ok(value) = core::str::from_utf8(&letter) {
-                draw_text(info, x + 32 + column_px, y + 80 + row * 16,
-                          value, 1, [234, 244, 255]);
+    let tx = x + 14;
+    let ty = y + 60;
+    let tw = width.saturating_sub(28);
+    let th = height.saturating_sub(74);
+    rounded_rect(info, tx, ty, tw, th, 12, [16, 20, 32], 255);
+
+    let max_col = tw.saturating_sub(32);
+    let line_h = 18usize;
+    let max_rows = th.saturating_sub(44) / line_h;
+
+    // Count total visual rows so we auto-scroll to the bottom like a real Linux terminal.
+    let mut total_rows = 0usize;
+    {
+        let mut col_px = 0usize;
+        let mut line_nonempty = false;
+        for &byte in output {
+            if byte == b'\r' { continue; }
+            if byte == b'\n' {
+                total_rows += 1;
+                col_px = 0;
+                line_nonempty = false;
+                continue;
             }
-            column_px += char_advance(byte, 1);
+            let adv = char_advance(byte, 1);
+            if col_px + adv > max_col {
+                total_rows += 1;
+                col_px = 0;
+            }
+            col_px += adv;
+            line_nonempty = true;
+        }
+        if line_nonempty {
+            total_rows += 1;
         }
     }
-    draw_text(info, x + 32, y + height - 92, "aos>", 1, [137, 204, 255]);
-    let mut input_x = x + 88;
-    for &byte in input {
-        let letter = [byte];
-        if let Ok(value) = core::str::from_utf8(&letter) {
-            draw_text(info, input_x, y + height - 92,
-                      value, 1, [234, 244, 255]);
+    let skip_rows = total_rows.saturating_sub(max_rows);
+
+    let mut cur_row = 0usize;
+    let mut drawn_rows = 0usize;
+    let mut idx = 0usize;
+    while idx < output.len() {
+        let mut end = idx;
+        while end < output.len() && output[end] != b'\n' {
+            end += 1;
         }
-        input_x += char_advance(byte, 1);
+        let line = &output[idx..end];
+        let prompt_prefix = b"user@aos:~$ ";
+        let is_prompt = line.starts_with(prompt_prefix);
+
+        let mut col_px = 0usize;
+        if is_prompt {
+            if cur_row >= skip_rows && drawn_rows < max_rows {
+                let ry = ty + 14 + drawn_rows * line_h;
+                let pen = draw_linux_prompt(info, tx + 16, ry);
+                col_px = pen - (tx + 16);
+            } else {
+                col_px = text_width("user@aos:~$ ", 1);
+            }
+        }
+        let content = if is_prompt { &line[prompt_prefix.len()..] } else { line };
+        let mut first_row_of_line = true;
+        for &byte in content {
+            if byte == b'\r' { continue; }
+            let adv = char_advance(byte, 1);
+            if col_px + adv > max_col {
+                if cur_row >= skip_rows && drawn_rows < max_rows {
+                    drawn_rows += 1;
+                }
+                cur_row += 1;
+                col_px = 0;
+                first_row_of_line = false;
+            }
+            if cur_row >= skip_rows && drawn_rows < max_rows && (32..=126).contains(&byte) {
+                let ry = ty + 14 + drawn_rows * line_h;
+                let col = if is_prompt && first_row_of_line {
+                    [236, 244, 255]
+                } else {
+                    [198, 214, 238]
+                };
+                if let Ok(value) = core::str::from_utf8(&[byte]) {
+                    draw_text(info, tx + 16 + col_px, ry, value, 1, col);
+                }
+            }
+            col_px += adv;
+        }
+        if cur_row >= skip_rows && drawn_rows < max_rows {
+            drawn_rows += 1;
+        }
+        cur_row += 1;
+        idx = if end < output.len() { end + 1 } else { end };
+    }
+
+    // Active Linux prompt line at bottom (immediately after last output row)
+    let prompt_y = ty + 14 + drawn_rows.min(max_rows) * line_h;
+    let mut input_x = draw_linux_prompt(info, tx + 16, prompt_y);
+    let max_input_x = tx + tw.saturating_sub(24);
+    for &byte in input {
+        let adv = char_advance(byte, 1);
+        if input_x + adv > max_input_x { break; }
+        if let Ok(value) = core::str::from_utf8(&[byte]) {
+            draw_text(info, input_x, prompt_y, value, 1, [242, 248, 255]);
+        }
+        input_x += adv;
+    }
+    // Crisp Linux block cursor
+    rounded_rect(info, input_x + 1, prompt_y + 2, 8, 15, 2, [104, 188, 255], 220);
+}
+
+static mut START_EMBLEM_INK: [[u8; 4]; 1600] = [[0; 4]; 1600];
+static START_EMBLEM_READY: AtomicBool = AtomicBool::new(false);
+
+fn draw_start_emblem(info: &BootInfo, x: usize, y: usize) {
+    const A: &[(i32, i32)] = &[(16, 3), (24, 3), (38, 37), (29, 37),
+        (25, 27), (15, 27), (11, 37), (2, 37)];
+    const COUNTER: &[(i32, i32)] = &[(20, 12), (16, 22), (24, 22)];
+    const BOLT: &[(i32, i32)] = &[(29, 13), (15, 25), (22, 25),
+        (15, 36), (32, 21), (24, 21)];
+    const SPARK: &[(i32, i32)] = &[(8, 2), (3, 10), (7, 10),
+        (4, 17), (13, 7), (8, 7)];
+    if !START_EMBLEM_READY.load(Ordering::Relaxed) {
+        for row in 0..40 {
+            for col in 0..40 {
+                let body = cursor_coverage(col, row, A, 0, 0)
+                    .saturating_sub(cursor_coverage(col, row, COUNTER, 0, 0));
+                let halo = [(-1, 0), (1, 0), (0, -1), (0, 1)].into_iter()
+                    .map(|(dx, dy)| cursor_coverage(col, row, BOLT, dx, dy))
+                    .max().unwrap_or(0) / 3;
+                let bolt = cursor_coverage(col, row, BOLT, 0, 0);
+                let spark = cursor_coverage(col, row, SPARK, 0, 0);
+                unsafe { START_EMBLEM_INK[row * 40 + col] = [body, halo, bolt, spark]; }
+            }
+        }
+        START_EMBLEM_READY.store(true, Ordering::Relaxed);
+    }
+    for row in 0..40 {
+        for col in 0..40 {
+            let ink = unsafe { START_EMBLEM_INK[row * 40 + col] };
+            for (alpha, colour) in ink.into_iter().zip(
+                [[12, 17, 27], [47, 145, 255], [25, 133, 255], [62, 184, 255]]) {
+                if alpha != 0 { blend_pixel(info, x + col, y + row, colour, alpha); }
+            }
+        }
     }
 }
 
 fn render_taskbar(info: &BootInfo, selected: usize) {
     let y = info.height - TASKBAR_BUFFER_HEIGHT;
-    TASKBAR_ORIGIN_X.store(0, Ordering::Relaxed);
-    TASKBAR_ORIGIN_Y.store(y, Ordering::Relaxed);
-    SHELL_BUFFER_STRIDE.store(TASKBAR_BUFFER_WIDTH, Ordering::Relaxed);
-    SHELL_BUFFER_HEIGHT.store(TASKBAR_BUFFER_HEIGHT, Ordering::Relaxed);
-    TASKBAR_DRAW.store(true, Ordering::Relaxed);
     paint_wallpaper_region(info, 0, y, info.width, TASKBAR_BUFFER_HEIGHT);
-    rounded_rect(info, 0, y, info.width, TASKBAR_BUFFER_HEIGHT, 0, [247, 250, 255], 220);
-    fill_rect(info, 0, y, info.width, 1, [246, 249, 255]);
+    // Frosted acrylic glass taskbar over the cached wallpaper.
+    frosted_glass_rounded_rect(info, 0, y, info.width, TASKBAR_BUFFER_HEIGHT,
+                               0, [244, 248, 255], 178, 9);
+    blend_hline(info, 0, y, info.width, [255, 255, 255], 195);
     if START_OPEN.load(Ordering::Relaxed) {
         rounded_rect(info, 3, y + 4, 50, 48, 12, [255, 255, 255], 205);
     }
-    draw_text(info, 7, y + 12, "AOS", 2, [219, 54, 76]);
-    rounded_rect(info, 62, y + 9, TASKBAR_APPS_X - 72, 38, 19, [255, 255, 255], 190);
+    draw_start_emblem(info, 8, y + 8);
+    rounded_rect(info, 62, y + 9, TASKBAR_APPS_X - 72, 38, 19, [255, 255, 255], 205);
     circle(info, 76, y + 25, 7, [87, 105, 130], 255);
     circle(info, 76, y + 25, 5, [247, 250, 255], 255);
     for step in 0..6 { fill_rect(info, 81 + step, y + 30 + step, 2, 2, [87, 105, 130]); }
     draw_text(info, 98, y + 18, "Find apps", 1, [73, 91, 119]);
     TASKBAR_FOCUS.store((selected * TASKBAR_TILE) as u64, Ordering::Relaxed);
-    for i in 0..8 {
-        let left = TASKBAR_APPS_X + i * TASKBAR_TILE;
-        if i == selected {
-            rounded_rect(info, left + 2, y + 3, TASKBAR_TILE - 4, 50, 14, [255, 255, 255], 210);
+    for (slot, &app_id) in TASKBAR_APPS.iter().enumerate() {
+        let left = TASKBAR_APPS_X + slot * TASKBAR_TILE;
+        if app_id == selected {
+            rounded_rect(info, left + 2, y + 3, TASKBAR_TILE - 4, 50, 14, [255, 255, 255], 215);
         }
-        rounded_rect(info, left + 6, y + 5, 44, 44, 12, APP_COLOURS[i], 255);
-        rounded_rect(info, left + 10, y + 8, 36, 10, 5, [255, 255, 255], 36);
-        draw_app_symbol(info, i, left + 4, y + 3, APP_COLOURS[i]);
-        if i == SHELL_ACTIVE.load(Ordering::Relaxed) && WINDOW_VISIBLE.load(Ordering::Relaxed) {
-            fill_rect(info, left + 16, info.height - 3, 24, 3, [100, 113, 200]);
+        rounded_rect(info, left + 6, y + 5, 44, 44, 12, APP_COLOURS[app_id], 255);
+        rounded_rect(info, left + 10, y + 8, 36, 10, 5, [255, 255, 255], 42);
+        draw_app_symbol(info, app_id, left + 4, y + 3, APP_COLOURS[app_id]);
+        if app_id == SHELL_ACTIVE.load(Ordering::Relaxed) && WINDOW_VISIBLE.load(Ordering::Relaxed) {
+            rounded_rect(info, left + 16, info.height - 4, 24, 3, 1, [90, 108, 215], 255);
         }
     }
-    draw_text(info, info.width - 157, y + 8, "AOS", 1, [46, 64, 100]);
-    draw_text(info, info.width - 157, y + 29, "Desktop", 1, [89, 111, 152]);
     let (hour, minute, day, month, year) = read_clock();
     let clock = [b'0' + hour / 10, b'0' + hour % 10, b':',
                  b'0' + minute / 10, b'0' + minute % 10];
@@ -1901,20 +2292,11 @@ fn render_taskbar(info: &BootInfo, selected: usize) {
         draw_text(info, info.width - 91, y + 29, date, 1, [89, 111, 152]);
     }
     fill_rect(info, info.width - 5, y + 8, 1, 40, [185, 199, 225]);
-    TASKBAR_DRAW.store(false, Ordering::Relaxed);
-    for row in 0..TASKBAR_BUFFER_HEIGHT {
-        let width = TASKBAR_BUFFER_WIDTH.min(info.width);
-        let src = row * TASKBAR_BUFFER_WIDTH * 4;
-        let dest = ((y + row) * info.stride) * 4;
-        if dest + width * 4 > info.framebuffer_size { break; }
-        unsafe {
-            copy_nonoverlapping(((&raw const TASKBAR_BUFFER) as *const u8).add(src),
-                                info.framebuffer.add(dest), width * 4);
-        }
-    }
+    mark_dirty(0, y, info.width, TASKBAR_BUFFER_HEIGHT);
 }
 
 const START_APPS: [usize; 7] = [0, 1, 7, 3, 5, 4, 2];
+const START_PINS: [usize; 6] = [7, 1, 0, 2, 3, 4];
 
 fn start_matches(app: usize, query: &[u8]) -> bool {
     query.is_empty() || LABELS[app].as_bytes().windows(query.len()).any(|part|
@@ -1930,37 +2312,40 @@ fn start_app_count(query: &[u8]) -> usize {
 }
 
 fn start_menu_rect(info: &BootInfo) -> (usize, usize, usize, usize) {
-    let height = 560.min(info.height - TASKBAR_BUFFER_HEIGHT - 16);
+    let height = 540.min(info.height - TASKBAR_BUFFER_HEIGHT - 16);
     (0, info.height - TASKBAR_BUFFER_HEIGHT - height, 540.min(info.width), height)
 }
 
 fn render_start_menu(info: &BootInfo, query: &[u8], selection: usize) {
     let (x, y, width, height) = start_menu_rect(info);
     let origin_y = y.saturating_sub(8);
-    let region_width = (width + 16).min(info.width);
-    let region_height = (height + y - origin_y).min(info.height - origin_y);
+    let region_width = (width + 16).min(info.width).min(START_BACKING_SIDE);
+    let region_height = (height + y - origin_y).min(info.height - origin_y).min(START_BACKING_SIDE);
     let capture = !START_BACKING_VALID.swap(true, Ordering::Relaxed);
-    for row in 0..region_height {
-        let offset = row * START_BACKING_SIDE * 4;
-        let display = ((origin_y + row) * info.stride) * 4;
-        unsafe {
-            let backing = ((&raw mut START_BACKING) as *mut u8).add(offset);
-            if capture { copy_nonoverlapping(info.framebuffer.add(display), backing, region_width * 4); }
-            copy_nonoverlapping(backing, ((&raw mut TASKBAR_BUFFER) as *mut u8).add(offset),
-                                region_width * 4);
+    let bb = BACKBUFFER_PTR.load(Ordering::Relaxed) as *mut u32;
+    let sb = START_BG_PTR.load(Ordering::Relaxed) as *mut u32;
+    if !bb.is_null() && !sb.is_null() {
+        for row in 0..region_height {
+            let bb_off = (origin_y + row) * info.width + x;
+            let sb_off = row * START_BACKING_SIDE;
+            unsafe {
+                if capture {
+                    copy_nonoverlapping(bb.add(bb_off), sb.add(sb_off), region_width);
+                } else {
+                    copy_nonoverlapping(sb.add(sb_off), bb.add(bb_off), region_width);
+                }
+            }
         }
     }
-    TASKBAR_ORIGIN_X.store(x, Ordering::Relaxed);
-    TASKBAR_ORIGIN_Y.store(origin_y, Ordering::Relaxed);
-    SHELL_BUFFER_STRIDE.store(START_BACKING_SIDE, Ordering::Relaxed);
-    SHELL_BUFFER_HEIGHT.store(START_BACKING_SIDE, Ordering::Relaxed);
-    TASKBAR_DRAW.store(true, Ordering::Relaxed);
-    rounded_rect(info, x + 4, y.saturating_sub(8), width + 12, height + 8, 26,
-                 [23, 35, 84], 32);
-    rounded_rect(info, x, y, width, height, 22, [239, 245, 255], 255);
-    draw_text(info, x + 22, y + 16, "AOS", 2, [245, 69, 83]);
-    draw_text(info, x + 88, y + 16, "Start", 2, [46, 64, 100]);
-    rounded_rect(info, x + 20, y + 62, width - 40, 36, 18, [255, 255, 255], 255);
+    // Feathered shadow + true frosted glass Start menu panel.
+    rounded_rect(info, x + 2, y.saturating_sub(8), width + 14, height + 8, 28,
+                 [16, 28, 72], 18);
+    rounded_rect(info, x + 2, y.saturating_sub(4), width + 9, height + 4, 25,
+                 [18, 32, 78], 24);
+    frosted_glass_rounded_rect(info, x, y, width, height, 22, [238, 244, 255], 195, 10);
+    draw_start_emblem(info, x + 22, y + 8);
+    draw_text(info, x + 76, y + 16, "AOS Start", 2, [46, 64, 100]);
+    rounded_rect(info, x + 20, y + 62, width - 40, 36, 18, [255, 255, 255], 235);
     if query.is_empty() {
         draw_text(info, x + 32, y + 70, "Search applications", 1, [79, 98, 126]);
     } else if let Ok(text) = core::str::from_utf8(query) {
@@ -1970,36 +2355,49 @@ fn render_start_menu(info: &BootInfo, query: &[u8], selection: usize) {
     for row in 0..count {
         let app = start_app_at(query, row).unwrap();
         let top = y + 112 + row * 48;
-        if row == selection { rounded_rect(info, x + 12, top, 294, 48, 14, [216, 229, 250], 255); }
+        if row == selection { rounded_rect(info, x + 12, top, 294, 48, 14, [216, 229, 250], 230); }
         rounded_rect(info, x + 22, top + 2, 44, 44, 12, APP_COLOURS[app], 255);
         draw_app_symbol(info, app, x + 20, top, APP_COLOURS[app]);
         draw_text(info, x + 82, top + 9, LABELS[app], 2, [33, 52, 88]);
     }
     if count == 0 { draw_text(info, x + 26, y + 126, "No apps found", 1, [89, 111, 152]); }
     draw_text(info, x + 330, y + 118, "Pinned", 1, [89, 111, 152]);
-    for (index, app) in [7usize, 1, 0, 2].into_iter().enumerate() {
+    for (index, app) in START_PINS.into_iter().enumerate() {
         let left = x + 330 + index % 2 * 96;
         let top = y + 150 + index / 2 * 106;
-        rounded_rect(info, left, top, 88, 96, 16, [223, 233, 251], 255);
+        rounded_rect(info, left, top, 88, 96, 16, [255, 255, 255], 165);
         rounded_rect(info, left + 20, top + 8, 48, 48, 13, APP_COLOURS[app], 255);
         draw_app_symbol(info, app, left + 20, top + 8, APP_COLOURS[app]);
         let text_x = left + (88 - text_width(LABELS[app], 1)) / 2;
         draw_text(info, text_x, top + 66, LABELS[app], 1, [46, 64, 100]);
     }
-    fill_rect(info, x + 20, y + height - 58, width - 40, 1, [211, 223, 245]);
+    blend_hline(info, x + 20, y + height - 58, width - 40, [190, 206, 235], 180);
     draw_text(info, x + 24, y + height - 37, "Local session", 1, [89, 111, 152]);
     rounded_rect(info, x + width - 148, y + height - 51, 44, 44, 12, APP_COLOURS[6], 255);
     draw_app_symbol(info, 6, x + width - 150, y + height - 53, APP_COLOURS[6]);
     draw_text(info, x + width - 96, y + height - 37, "Power", 1, [46, 64, 100]);
-    TASKBAR_DRAW.store(false, Ordering::Relaxed);
-    for row in 0..region_height {
-        let source = row * START_BACKING_SIDE * 4;
-        let display = ((origin_y + row) * info.stride) * 4;
-        unsafe {
-            copy_nonoverlapping(((&raw const TASKBAR_BUFFER) as *const u8).add(source),
-                                info.framebuffer.add(display), region_width * 4);
-        }
+    if START_POWER_OPEN.load(Ordering::Relaxed) {
+        let px = x + width - 196;
+        let py = y + height - 154;
+        // Soft drop shadow + crisp native Power popover card inside Start
+        rounded_rect(info, px.saturating_sub(4), py.saturating_sub(2), 188, 98, 16, [18, 32, 76], 26);
+        rounded_rect(info, px, py, 180, 92, 14, [250, 252, 255], 248);
+        // Row 1: Shut Down
+        rounded_rect(info, px + 8, py + 8, 164, 36, 10, [252, 236, 239], 255);
+        circle(info, px + 26, py + 26, 9, [224, 72, 92], 255);
+        circle(info, px + 26, py + 26, 6, [252, 236, 239], 255);
+        fill_rect(info, px + 25, py + 15, 2, 9, [224, 72, 92]);
+        draw_text(info, px + 44, py + 17, "Shut Down", 1, [148, 34, 52]);
+        // Row 2: Restart
+        rounded_rect(info, px + 8, py + 48, 164, 36, 10, [232, 243, 255], 255);
+        circle(info, px + 26, py + 66, 9, [44, 136, 238], 255);
+        circle(info, px + 26, py + 66, 6, [232, 243, 255], 255);
+        fill_rect(info, px + 26, py + 56, 10, 8, [232, 243, 255]);
+        fill_rect(info, px + 26, py + 56, 7, 3, [44, 136, 238]);
+        fill_rect(info, px + 30, py + 56, 3, 7, [44, 136, 238]);
+        draw_text(info, px + 44, py + 57, "Restart", 1, [30, 82, 162]);
     }
+    mark_dirty(x, origin_y, region_width, region_height);
 }
 
 fn read_clock() -> (u8, u8, u8, u8, u8) {
@@ -2101,200 +2499,4 @@ fn render_window_controls(info: &BootInfo, x: usize, y: usize) {
         fill_rect(info, centre - 6 + step, y + 18 + step, 1, 1, colour);
         fill_rect(info, centre + 5 - step, y + 18 + step, 1, 1, colour);
     }
-}
-
-const FONT_SMALL: &[u8] = include_bytes!("../assets/inter-small.bin");
-const FONT_LARGE: &[u8] = include_bytes!("../assets/inter-large.bin");
-const ADVANCE_SMALL: &[u8] = include_bytes!("../assets/inter-small-advance.bin");
-const ADVANCE_LARGE: &[u8] = include_bytes!("../assets/inter-large-advance.bin");
-
-fn char_advance(byte: u8, scale: usize) -> usize {
-    let index = if (32..=126).contains(&byte) { (byte - 32) as usize }
-                else { (b'?' - 32) as usize };
-    if scale >= 2 { ADVANCE_LARGE[index] as usize }
-    else { ADVANCE_SMALL[index] as usize }
-}
-
-fn text_width(message: &str, scale: usize) -> usize {
-    message.bytes().map(|byte| char_advance(byte, scale)).sum()
-}
-
-fn draw_text(info: &BootInfo, x: usize, y: usize, message: &str,
-             scale: usize, colour: [u8; 3]) {
-    let (atlas, cell_width, cell_height, advances) = if scale >= 2 {
-        (FONT_LARGE, 24usize, 28usize, ADVANCE_LARGE)
-    } else {
-        (FONT_SMALL, 16usize, 18usize, ADVANCE_SMALL)
-    };
-    let mut pen = x;
-    for byte in message.bytes() {
-        let index = if (32..=126).contains(&byte) { (byte - 32) as usize }
-                    else { (b'?' - 32) as usize };
-        let start = index * cell_width * cell_height;
-        for row in 0..cell_height {
-            for col in 0..cell_width {
-                let alpha = atlas[start + row * cell_width + col];
-                if alpha != 0 {
-                    blend_pixel(info, pen + col, y + row, colour, alpha);
-                }
-            }
-        }
-        pen += advances[index] as usize;
-    }
-}
-
-fn blend_pixel(info: &BootInfo, x: usize, y: usize, rgb: [u8; 3], alpha: u8) {
-    if x >= info.width || y >= info.height || info.pixel_format > 1 { return; }
-    let Some(pixel) = draw_pixel_ptr(info, x, y) else { return; };
-    let colour = if info.pixel_format == 1 { [rgb[2], rgb[1], rgb[0]] } else { rgb };
-    for (channel, value) in colour.into_iter().enumerate() {
-        unsafe {
-            let component = pixel.add(channel);
-            let old = core::ptr::read_volatile(component) as u16;
-            let mixed = (old * (255 - alpha as u16) + value as u16 * alpha as u16) / 255;
-            write_volatile(component, mixed as u8);
-        }
-    }
-}
-
-fn draw_pixel_ptr(info: &BootInfo, x: usize, y: usize) -> Option<*mut u8> {
-    if TASKBAR_DRAW.load(Ordering::Relaxed) {
-        let origin_x = TASKBAR_ORIGIN_X.load(Ordering::Relaxed);
-        let origin_y = TASKBAR_ORIGIN_Y.load(Ordering::Relaxed);
-        let local_x = x.checked_sub(origin_x)?;
-        let local_y = y.checked_sub(origin_y)?;
-        let stride = SHELL_BUFFER_STRIDE.load(Ordering::Relaxed);
-        if local_x >= stride || local_y >= SHELL_BUFFER_HEIGHT.load(Ordering::Relaxed) {
-            return None;
-        }
-        let offset = (local_y * stride + local_x) * 4;
-        return Some(unsafe { ((&raw mut TASKBAR_BUFFER) as *mut u8).add(offset) });
-    }
-    let offset = (y * info.stride + x) * 4;
-    if offset + 4 > info.framebuffer_size { return None; }
-    Some(unsafe { info.framebuffer.add(offset) })
-}
-
-fn put_pixel(info: &BootInfo, x: usize, y: usize, rgb: [u8; 3]) {
-    if x >= info.width || y >= info.height || info.pixel_format > 1 { return; }
-    let Some(pixel) = draw_pixel_ptr(info, x, y) else { return; };
-    let colour = if info.pixel_format == 1 { [rgb[2], rgb[1], rgb[0]] } else { rgb };
-    for (channel, value) in colour.into_iter().enumerate() {
-        unsafe { write_volatile(pixel.add(channel), value); }
-    }
-}
-
-fn rounded_rect(info: &BootInfo, x: usize, y: usize, width: usize,
-                height: usize, radius: usize, rgb: [u8; 3], alpha: u8) {
-    if width == 0 || height == 0 { return; }
-    let r = radius.min((width - 1) / 2).min((height - 1) / 2) as isize;
-    let left = x as isize + r;
-    let right = (x + width - 1) as isize - r;
-    let top = y as isize + r;
-    let bottom = (y + height - 1) as isize - r;
-    for py in y..y.saturating_add(height).min(info.height) {
-        for px in x..x.saturating_add(width).min(info.width) {
-            let nearest_x = (px as isize).clamp(left, right);
-            let nearest_y = (py as isize).clamp(top, bottom);
-            let dx = px as isize - nearest_x;
-            let dy = py as isize - nearest_y;
-            if dx * dx + dy * dy <= r * r {
-                if alpha == 255 { put_pixel(info, px, py, rgb); }
-                else { blend_pixel(info, px, py, rgb, alpha); }
-            }
-        }
-    }
-}
-
-fn circle(info: &BootInfo, cx: usize, cy: usize, radius: usize,
-          rgb: [u8; 3], alpha: u8) {
-    let x = cx.saturating_sub(radius);
-    let y = cy.saturating_sub(radius);
-    rounded_rect(info, x, y, radius * 2 + 1, radius * 2 + 1, radius, rgb, alpha);
-}
-
-
-fn fill_rect(info: &BootInfo, x: usize, y: usize, width: usize, height: usize,
-             rgb: [u8; 3]) {
-    if info.pixel_format > 1 {
-        return;
-    }
-    for py in y..y.saturating_add(height).min(info.height) {
-        for px in x..x.saturating_add(width).min(info.width) {
-            let Some(pixel) = draw_pixel_ptr(info, px, py) else { continue; };
-            let bytes = if info.pixel_format == 1 {
-                [rgb[2], rgb[1], rgb[0]]
-            } else {
-                rgb
-            };
-            unsafe {
-                write_volatile(pixel, bytes[0]);
-                write_volatile(pixel.add(1), bytes[1]);
-                write_volatile(pixel.add(2), bytes[2]);
-            }
-        }
-    }
-}
-
-fn outb(port: u16, value: u8) {
-    unsafe { asm!("out dx, al", in("dx") port, in("al") value) }
-}
-
-fn ps2_write(port: u16, value: u8) -> bool {
-    for _ in 0..100_000 {
-        if inb(0x64) & 2 == 0 {
-            outb(port, value);
-            return true;
-        }
-    }
-    false
-}
-
-fn ps2_enable_mouse() -> bool {
-    for _ in 0..32 {
-        if inb(0x64) & 1 == 0 { break; }
-        let _ = inb(0x60);
-    }
-    if !ps2_write(0x64, 0xa8) { return false; }
-    if !ps2_write(0x64, 0xd4) || !ps2_write(0x60, 0xf4) { return false; }
-    for _ in 0..100_000 {
-        let status = inb(0x64);
-        if status & 1 == 0 { continue; }
-        let byte = inb(0x60);
-        if status & 0x20 != 0 { return byte == 0xfa; }
-    }
-    false
-}
-
-fn inb(port: u16) -> u8 {
-    let value: u8;
-    unsafe { asm!("in al, dx", in("dx") port, out("al") value) }
-    value
-}
-
-fn serial_init() {
-    outb(0x3f9, 0x00);
-    outb(0x3fb, 0x80);
-    outb(0x3f8, 0x03);
-    outb(0x3f9, 0x00);
-    outb(0x3fb, 0x03);
-    outb(0x3fa, 0xc7);
-    outb(0x3fc, 0x0b);
-}
-
-fn serial_write(bytes: &[u8]) {
-    for &byte in bytes {
-        while inb(0x3fd) & 0x20 == 0 {}
-        outb(0x3f8, byte);
-    }
-}
-
-fn serial_hex(mut value: u64) {
-    let mut text = [b'0'; 16];
-    for digit in text.iter_mut().rev() {
-        let nibble = (value & 0xf) as u8;
-        *digit = if nibble < 10 { b'0' + nibble } else { b'A' + nibble - 10 };
-        value >>= 4;
-    }
-    serial_write(&text);
 }
