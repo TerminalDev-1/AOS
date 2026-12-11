@@ -68,3 +68,24 @@ purple/blue wallpaper, rounded light windows, an AOS-branded Start menu and a
 light bottom taskbar. Do not replace this with Windows wallpaper or branding.
 The owner's language-choice clarification is
 recorded in `How-developer-felt-when-he-discovered-that-operating-systems-could-be-built-in-other-languages-not-mainly-assembly.md`.
+
+## Known issues (fix next session)
+
+- **System Health memory shows "0% in use".** The Memory card and the health
+  check read 0% even though AOS plainly uses memory (the card's MB figure and
+  the real footprint disagree with it). The percentage calculation is wrong
+  somewhere between the used and total figures in `render_system_health`; find
+  it and make the percent, the bar and the "Memory" health row agree.
+
+## Milestones
+
+- **2026-12-11, AOS Beta 1.** After a month away the owner came back to AOS and,
+  in a single day, it went from a QEMU toy to a system that runs on real
+  hardware (Lenovo ThinkPad E555): installed from a USB stick onto the SSD over
+  AHCI, booted with its own loader, signed in, cooled the CPU with AMD P-state
+  control, shut the machine off through ACPI, and does it all in about 21.7 MB.
+  Along the way: a FAT32 data volume that fills the disk, a glass Setup, an OOBE
+  with a Welcome sign-in, ADisk, a file browser, a black Mac-style cursor, a
+  wallpaper with a giant glass A and a terminal. The owner's verdict after
+  installing it: it works flawlessly, and it was a wild ride to get there. This
+  is the point the project stopped being an experiment and became a real OS.
