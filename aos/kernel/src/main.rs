@@ -47,7 +47,18 @@ static DISK_CHECKED: AtomicBool = AtomicBool::new(false);
 static DISK_BYTES: AtomicU64 = AtomicU64::new(0);
 static TASKBAR_FOCUS: AtomicU64 = AtomicU64::new(0);
 const TASKBAR_TILE: usize = 56;
-const TASKBAR_APPS_X: usize = 72;
+// The taskbar is centred: the Start button, a divider, then the app tiles.
+const TASKBAR_START_WIDTH: usize = 56;
+const TASKBAR_GAP: usize = 16;
+
+fn taskbar_start_x(info: &BootInfo) -> usize {
+    let group = TASKBAR_START_WIDTH + TASKBAR_GAP + TASKBAR_APPS.len() * TASKBAR_TILE;
+    info.width.saturating_sub(group) / 2
+}
+
+fn taskbar_apps_x(info: &BootInfo) -> usize {
+    taskbar_start_x(info) + TASKBAR_START_WIDTH + TASKBAR_GAP
+}
 const TASKBAR_BUFFER_HEIGHT: usize = 56;
 
 // Fast RAM compositor buffers (allocated dynamically from UEFI conventional memory).
@@ -1016,7 +1027,9 @@ pub extern "sysv64" fn kernel_main(info_ptr: *const BootInfo) -> ! {
                 }
                 if click {
                     let taskbar_y = info.height - TASKBAR_BUFFER_HEIGHT;
-                    if mouse.y >= taskbar_y && mouse.x < TASKBAR_APPS_X - 8 {
+                    let start_x = taskbar_start_x(info);
+                    if mouse.y >= taskbar_y && mouse.x >= start_x
+                        && mouse.x < start_x + TASKBAR_START_WIDTH {
                         let open = !START_OPEN.load(Ordering::Relaxed);
                         START_OPEN.store(open, Ordering::Relaxed);
                         START_CARET.store(true, Ordering::Relaxed);
@@ -1126,9 +1139,10 @@ pub extern "sysv64" fn kernel_main(info_ptr: *const BootInfo) -> ! {
                         continue;
                     }
                     if mouse.y >= taskbar_y
-                        && mouse.x >= TASKBAR_APPS_X && mouse.x < TASKBAR_APPS_X + TASKBAR_APPS.len() * TASKBAR_TILE
+                        && mouse.x >= taskbar_apps_x(info)
+                        && mouse.x < taskbar_apps_x(info) + TASKBAR_APPS.len() * TASKBAR_TILE
                     {
-                        let tile = (mouse.x - TASKBAR_APPS_X) / TASKBAR_TILE;
+                        let tile = (mouse.x - taskbar_apps_x(info)) / TASKBAR_TILE;
                         let app_id = TASKBAR_APPS[tile];
                         mouse.erase(info);
                         if app_id == active && WINDOW_VISIBLE.load(Ordering::Relaxed) {
@@ -2606,14 +2620,16 @@ fn render_taskbar(info: &BootInfo, selected: usize) {
     frosted_glass_rounded_rect(info, 0, y, info.width, TASKBAR_BUFFER_HEIGHT,
                                0, [244, 248, 255], 178, 9);
     blend_hline(info, 0, y, info.width, [255, 255, 255], 195);
+    let start_x = taskbar_start_x(info);
     if START_OPEN.load(Ordering::Relaxed) {
-        rounded_rect(info, 3, y + 4, 50, 48, 12, [255, 255, 255], 205);
+        rounded_rect(info, start_x + 3, y + 4, 50, 48, 12, [255, 255, 255], 205);
     }
-    draw_start_emblem(info, 8, y + 8);
-    fill_rect(info, TASKBAR_APPS_X - 10, y + 14, 1, 28, [196, 208, 230]);
+    draw_start_emblem(info, start_x + 8, y + 8);
+    let apps_x = taskbar_apps_x(info);
+    fill_rect(info, apps_x - TASKBAR_GAP / 2 - 1, y + 14, 1, 28, [196, 208, 230]);
     TASKBAR_FOCUS.store((selected * TASKBAR_TILE) as u64, Ordering::Relaxed);
     for (slot, &app_id) in TASKBAR_APPS.iter().enumerate() {
-        let left = TASKBAR_APPS_X + slot * TASKBAR_TILE;
+        let left = apps_x + slot * TASKBAR_TILE;
         if app_id == selected {
             rounded_rect(info, left + 2, y + 3, TASKBAR_TILE - 4, 50, 14, [255, 255, 255], 215);
         }
@@ -2673,7 +2689,9 @@ fn start_app_count(query: &[u8]) -> usize {
 
 fn start_menu_rect(info: &BootInfo) -> (usize, usize, usize, usize) {
     let height = 572.min(info.height - TASKBAR_BUFFER_HEIGHT - 16);
-    (0, info.height - TASKBAR_BUFFER_HEIGHT - height, 540.min(info.width), height)
+    let width = 540.min(info.width);
+    // Centred above the centred taskbar.
+    ((info.width - width) / 2, info.height - TASKBAR_BUFFER_HEIGHT - height, width, height)
 }
 
 fn render_start_menu(info: &BootInfo, query: &[u8], selection: usize) {

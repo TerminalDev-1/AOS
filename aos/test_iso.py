@@ -105,8 +105,12 @@ def main():
              Image.open(OUT / "iso-preview-stable.png") as stable:
             width, height = first.size
             taskbar_box = (0, height - 56, width - 180, height)
+            # The taskbar and Start menu are centred.
+            start_x = (width - (56 + 16 + 5 * 56)) // 2
+            apps_x = start_x + 56 + 16
+            menu_x = (width - min(540, width)) // 2
             idle_taskbar = first.crop(taskbar_box).tobytes()
-            ink = first.convert("RGB").crop((8, height - 48, 48, height - 8)).tobytes()
+            ink = first.convert("RGB").crop((start_x + 8, height - 48, start_x + 48, height - 8)).tobytes()
             emblem = list(zip(ink[0::3], ink[1::3], ink[2::3]))
             assert any(max(pixel) < 50 for pixel in emblem), "Start emblem has no black A"
             assert any(b > 180 and b > r + 80 for r, g, b in emblem), \
@@ -255,7 +259,7 @@ def main():
         machine.screenshot(str(OUT / "start-search-preview.png"))
         for _ in range(5):
             machine.key("backspace")
-        menu_box = (0, height - 690, 556, height - 56)
+        menu_box = (menu_x, height - 690, menu_x + 556, height - 56)
         deadline = time.time() + 6
         while True:
             time.sleep(.3)
@@ -273,27 +277,27 @@ def main():
         machine.key("ctrl", "s")
         wait_log(b"AOS Write saved DOCUMENT.TXT", 3)
         machine.screenshot(str(OUT / "aos-desktop-preview.png"))
-        click(28, height - 28)
+        click(start_x + 28, height - 28)
         wait_log(b"AOS Start menu opened", 2)
         menu_y = height - 56 - min(572, height - 72)
-        click(470, menu_y + 198)
+        click(menu_x + 470, menu_y + 198)
         wait_log(b"AOS Start launched: System Health")
         time.sleep(1.3)
         machine.screenshot(str(OUT / "system-health-preview.png"))
-        click(28, height - 28)
+        click(start_x + 28, height - 28)
         wait_log(b"AOS Start menu opened", 3)
-        click(455, height - 85)
+        click(menu_x + 455, height - 85)
         wait_log(b"AOS Start power menu opened")
         machine.screenshot(str(OUT / "start-power-preview.png"))
         machine.key("esc")
         machine.key("esc")
-        click(28, height - 28)
+        click(start_x + 28, height - 28)
         wait_log(b"AOS Start menu opened", 4)
         click(width - 100, height - 150)
         wait_log(b"AOS Start menu dismissed")
-        click(72 + 4 * 56 + 28, height - 28)
+        click(apps_x + 4 * 56 + 28, height - 28)
         wait_log(b"AOS taskbar minimized window")
-        click(72 + 4 * 56 + 28, height - 28)
+        click(apps_x + 4 * 56 + 28, height - 28)
         wait_log(b"Mouse taskbar application: 0000000000000002")
         machine.key("ctrl", "esc")
         wait_log(b"AOS Start menu opened", 5)
@@ -301,16 +305,16 @@ def main():
         time.sleep(.4)
         machine.screenshot(str(OUT / "start-dismissed-preview.png"))
         # The third row of pinned tiles launches apps too.
-        click(28, height - 28)
+        click(start_x + 28, height - 28)
         wait_log(b"AOS Start menu opened", 6)
-        click(374, menu_y + 362 + 40)
+        click(menu_x + 374, menu_y + 362 + 40)
         wait_log(b"AOS Start launched: Terminal")
         # Verify native Start -> Power -> Restart actually reboots cleanly back to desktop!
-        click(28, height - 28)
+        click(start_x + 28, height - 28)
         wait_log(b"AOS Start menu opened", 7)
-        click(455, height - 85)
+        click(menu_x + 455, height - 85)
         wait_log(b"AOS Start power menu opened", 2)
-        click(430, height - 144)
+        click(menu_x + 430, height - 144)
         wait_log(b"AOS restart requested")
         deadline = time.time() + 30
         while serial.read_bytes().count(b"Framebuffer painted by kernel") < 2 and time.time() < deadline:

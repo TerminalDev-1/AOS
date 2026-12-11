@@ -159,8 +159,8 @@ NVMe drives are not supported yet: Setup reports "We couldn't find any drives".
 
 ## Desktop
 
-The taskbar holds Start and Files, Write, Terminal, Programs and System
-Health. Start has the only search box; type as soon as it opens (a caret
+The taskbar is centred: Start, then Files, Write, Terminal, Programs and System
+Health; Start opens centred above it. Start has the only search box; type as soon as it opens (a caret
 blinks in the box). Drag a window by its title bar to move it; it stays on
 screen between the top bar and the taskbar.
 

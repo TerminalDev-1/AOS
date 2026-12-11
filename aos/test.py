@@ -89,8 +89,10 @@ def main():
             "File Manager did not read text inside a folder"
         m.key("esc")
         m.key("esc")
-        # Cursor starts at screen centre. Move into the Write taskbar button.
-        for axis, distance in (("x", 72 + 56 + 28 - 640), ("y", 800 - 28 - 400)):
+        # Cursor starts at screen centre. Move into the Write taskbar button
+        # (the taskbar is centred: Start, a 16 px gap, then 56 px tiles).
+        apps_x = (1280 - (56 + 16 + 5 * 56)) // 2 + 56 + 16
+        for axis, distance in (("x", apps_x + 56 + 28 - 640), ("y", 800 - 28 - 400)):
             while distance:
                 value = max(-100, min(100, distance))
                 m.qmp("input-send-event", events=[{"type": "rel", "data": {
