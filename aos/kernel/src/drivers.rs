@@ -18,7 +18,7 @@ pub(crate) const INSTALLABLE: [(u8, &str, &[u8]); 4] = [
     (PS2_MOUSE, "PS/2 mouse", b"ps2mouse"),
     (ABSOLUTE_POINTER, "QEMU absolute pointer", b"absolutepointer"),
     (CLOCK, "CMOS real-time clock", b"clock"),
-    (BRIDGE, "AOS bridge (Store and Update)", b"bridge"),
+    (BRIDGE, "AOS bridge (Update)", b"bridge"),
 ];
 
 static INSTALLED: AtomicU8 = AtomicU8::new(0);

@@ -4,6 +4,7 @@ import argparse
 import os
 import shutil
 import subprocess
+import sys
 import threading
 from pathlib import Path
 
@@ -172,9 +173,16 @@ def main():
     # COM2 bridge: AOS Update from GitHub.
     cmd += ["-serial", f"tcp:127.0.0.1:{BRIDGE_PORT},server=on,wait=off"]
     threading.Thread(target=serve_bridge, kwargs={"wait": 60}, daemon=True).start()
-    print(f"[aos] booting UEFI image at {width}x{height}; serial log: {serial}", flush=True)
-    subprocess.call(cmd)
+    # QMP control socket for diagnosing a stuck guest (query-status,
+    # human-monitor-command "info registers") while the window is open.
+    from qemu import free_port
+    qmp_port = free_port()
+    cmd += ["-qmp", f"tcp:127.0.0.1:{qmp_port},server=on,wait=off"]
+    (OUT / "qmp.port").write_text(str(qmp_port))
+    print(f"[aos] booting UEFI image at {width}x{height}; serial log: {serial}; "
+          f"QMP on 127.0.0.1:{qmp_port}", flush=True)
+    return subprocess.call(cmd)
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())
