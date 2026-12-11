@@ -1,4 +1,4 @@
-"""AOS Setup end to end: boot the live ISO with a blank disk, open AOS
+"""AOS Setup end to end on a q35 (AHCI SATA) machine: boot the live ISO with a blank disk, open AOS
 Setup from Start, walk through the Windows-style installer, boot the
 installed disk on its own through the OOBE and the sign-in screen, then
 update it with AOS Update, including the boot loader."""
@@ -47,7 +47,10 @@ def main():
     serial = OUT / "setup-serial.log"
     serial.unlink(missing_ok=True)
     os.environ["QEMU"] = find_qemu()
+    # q35: a modern chipset whose disks sit on an AHCI SATA controller with no
+    # legacy IDE, like real PCs, so Setup, boot and Update all go over AHCI.
     firmware = [
+        "-machine", "q35",
         "-drive", f"if=pflash,unit=0,format=raw,readonly=on,file={code.as_posix()}",
         "-drive", f"if=pflash,unit=1,format=raw,file={vars_image.as_posix()}",
     ]
@@ -130,7 +133,8 @@ def main():
     with machine() as m:
         wait_log(b"Framebuffer painted by kernel", timeout=60)
         log = serial.read_bytes()
-        assert b"AOS FAT12 volume found on IDE" in log, "installed disk did not boot its data volume"
+        assert b"AOS FAT12 volume found on SATA (AHCI)" in log, \
+            "installed disk did not boot its data volume over AHCI"
         assert b"AOS using writable RAM disk" not in log
         wait_log(b"AOS OOBE started")
         log = serial.read_bytes()

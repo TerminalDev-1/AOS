@@ -29,8 +29,8 @@ with EDK2, not on real hardware.
    and `python aos/test_update.py` before calling a build working. The first
    boots an installed disk in QEMU; the second boots the ISO without a writable
    disk and checks the live RAM volume, taskbar, Start menu, window controls,
-   cursor and neon boot logo; the third installs AOS onto a blank disk with
-   AOS Setup, walks the first-boot OOBE
+   cursor and neon boot logo; the third installs AOS onto a blank SATA disk on a
+   q35 (AHCI) machine with AOS Setup, walks the first-boot OOBE
    (driver install, profile), signs in, and updates the installed disk's
    kernel and boot loader with AOS Update; the fourth runs Test update (install, reboot into it,
    removal) and delivers a newer kernel with AOS Update. AOS ships preview

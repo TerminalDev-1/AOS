@@ -1,4 +1,5 @@
-//! ATA PIO sector access and the FAT12 volume used for files and AIS programs.
+//! Disk sector access (AHCI when the PC has it, legacy IDE otherwise) and the
+//! FAT12 volume used for files and AIS programs.
 
 use super::*;
 
@@ -61,7 +62,21 @@ pub(crate) fn ata_read_sector(lba: u32, buffer: &mut [u8; 512]) -> bool {
     ata_read_sector_raw(lba, buffer)
 }
 
+/// One sector from the disk itself (never the RAM disk): the SATA disk on an
+/// AHCI controller when there is one, otherwise the legacy IDE disk.
 pub(crate) fn ata_read_sector_raw(lba: u32, buffer: &mut [u8; 512]) -> bool {
+    if ahci::active() { ahci::read_sector(lba, buffer) } else { ide_read_sector(lba, buffer) }
+}
+
+pub(crate) fn ata_write_sector_raw(lba: u32, buffer: &[u8; 512]) -> bool {
+    if ahci::active() { ahci::write_sector(lba, buffer) } else { ide_write_sector(lba, buffer) }
+}
+
+pub(crate) fn ata_identify_sectors() -> Option<u32> {
+    if ahci::active() { ahci::sectors() } else { ide_identify_sectors() }
+}
+
+fn ide_read_sector(lba: u32, buffer: &mut [u8; 512]) -> bool {
     if lba > 0x0fff_ffff {
         return false;
     }
@@ -107,7 +122,7 @@ pub(crate) fn ata_write_sector(lba: u32, buffer: &[u8; 512]) -> bool {
     ata_write_sector_raw(lba, buffer)
 }
 
-pub(crate) fn ata_write_sector_raw(lba: u32, buffer: &[u8; 512]) -> bool {
+fn ide_write_sector(lba: u32, buffer: &[u8; 512]) -> bool {
     if lba > 0x0fff_ffff { return false; }
     outb(0x1f6, 0xe0 | ((lba >> 24) as u8 & 0x0f));
     outb(0x1f2, 1);
@@ -442,7 +457,7 @@ pub(crate) fn delete_file(root: RootInfo, name: &[u8; 11]) -> bool {
 }
 
 /// Sector count of the primary-master ATA disk (LBA28), straight from IDENTIFY.
-pub(crate) fn ata_identify_sectors() -> Option<u32> {
+fn ide_identify_sectors() -> Option<u32> {
     outb(0x1f6, 0xa0);
     for port in 0x1f2..=0x1f5 { outb(port, 0); }
     outb(0x1f7, 0xec);

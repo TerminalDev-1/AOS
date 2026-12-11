@@ -151,9 +151,10 @@ preferred timing in the EDID the firmware read from the panel, or the
 largest mode the firmware offers when there is no EDID. (QEMU's firmware
 publishes no EDID, so it keeps the size `run.py` requests. QEMU's standard
 VGA also rounds a 1366-pixel width to 1360 while its firmware still writes
-1366-pixel rows, so 1366x768 looks skewed in QEMU only.) Setup cannot install
-on most PCs yet: AOS drives disks only through the legacy IDE interface, and
-it reports "We couldn't find any drives" on a SATA disk in AHCI mode.
+1366-pixel rows, so 1366x768 looks skewed in QEMU only.) AOS drives the first
+SATA disk through an AHCI controller (`kernel/src/ahci.rs`), the mode most PCs
+run SATA in, and falls back to the legacy IDE interface when there is none.
+NVMe drives are not supported yet: Setup reports "We couldn't find any drives".
 
 ## Input
 

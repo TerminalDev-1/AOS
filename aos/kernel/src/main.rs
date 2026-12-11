@@ -7,6 +7,7 @@ use core::ptr::{copy_nonoverlapping, read_unaligned, write_bytes, write_volatile
 use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
 
 mod gfx;
+mod ahci;
 mod drivers;
 mod esp;
 mod io;
@@ -549,6 +550,10 @@ pub extern "sysv64" fn kernel_main(info_ptr: *const BootInfo) -> ! {
         serial_hex(runtime.page_tables());
         serial_write(b"\r\n");
     }
+    // SATA disks on most PCs sit behind an AHCI controller, which hides
+    // the legacy IDE ports: use it when there is one.
+    let ahci_pages = (frames.allocate().unwrap_or(0), frames.allocate().unwrap_or(0));
+    ahci::enable(ahci_pages.0, ahci_pages.1);
     let mut probe = [0u8; 512];
     if !ata_read_sector_raw(0, &mut probe) && info.ramdisk_size >= 512 {
         USE_RAM_DISK.store(true, Ordering::Relaxed);
@@ -574,7 +579,8 @@ pub extern "sysv64" fn kernel_main(info_ptr: *const BootInfo) -> ! {
         if USE_RAM_DISK.load(Ordering::Relaxed) {
             serial_write(b"AOS FAT12 volume found in RAM\r\n");
         } else {
-            serial_write(b"AOS FAT12 volume found on IDE\r\n");
+            serial_write(if ahci::active() { b"AOS FAT12 volume found on SATA (AHCI)\r\n" }
+                         else { b"AOS FAT12 volume found on IDE\r\n" });
         }
     } else {
         serial_write(b"AOS FAT12 volume unavailable\r\n");
