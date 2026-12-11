@@ -15,6 +15,7 @@ mod setup;
 mod signin;
 mod storage;
 mod update;
+mod usbtablet;
 mod user;
 mod write;
 
@@ -368,13 +369,19 @@ impl Mouse {
     }
 
     fn absolute_event(&mut self, info: &BootInfo) -> bool {
-        if !vmmouse_pending() { return false; }
-        let [buttons, x, y, _] = vmport(39, 4);
+        // Coordinates scaled to 0..range by the device: USB tablet or vmmouse.
+        let (pressed, x, y, range) = if usbtablet::active() {
+            let Some((pressed, x, y)) = usbtablet::report() else { return false };
+            (pressed, x, y, 32768)
+        } else {
+            if !vmmouse_pending() { return false; }
+            let [buttons, x, y, _] = vmport(39, 4);
+            (buttons & 0x20 != 0, x, y, 65536)
+        };
         self.erase(info);
-        self.x = (x.min(65535) as usize * info.width / 65536).min(info.width - 1);
-        self.y = (y.min(65535) as usize * info.height / 65536).min(info.height - 1);
+        self.x = (x.min(range - 1) as usize * info.width / range as usize).min(info.width - 1);
+        self.y = (y.min(range - 1) as usize * info.height / range as usize).min(info.height - 1);
         self.draw(info);
-        let pressed = buttons & 0x20 != 0;
         let click = pressed && !self.left_down;
         self.left_down = pressed;
         click
@@ -406,6 +413,20 @@ fn vmmouse_enable() -> bool {
     }
     vmport(41, 0x53424152); // Absolute coordinates.
     true
+}
+
+/// The absolute pointer driver: QEMU's USB tablet when there is one (its
+/// pointer-mode switch happens on QEMU's main thread), otherwise vmmouse.
+fn absolute_pointer_enable(tablet_pages: (u64, u64)) -> bool {
+    if usbtablet::enable(tablet_pages.0, tablet_pages.1) {
+        serial_write(b"AOS USB tablet found\r\n");
+        return true;
+    }
+    vmmouse_enable()
+}
+
+fn absolute_pointer_pending() -> bool {
+    if usbtablet::active() { usbtablet::pending() } else { vmmouse_pending() }
 }
 
 fn vmmouse_pending() -> bool {
@@ -579,8 +600,9 @@ pub extern "sysv64" fn kernel_main(info_ptr: *const BootInfo) -> ! {
     // Installable drivers start only once first setup has installed them.
     let mut mouse_ready = drivers::installed(drivers::PS2_MOUSE) && ps2_enable_mouse();
     if mouse_ready { serial_write(b"PS/2 mouse enabled\r\n"); }
+    let tablet_pages = (frames.allocate().unwrap_or(0), frames.allocate().unwrap_or(0));
     let mut absolute_mouse = mouse_ready && drivers::installed(drivers::ABSOLUTE_POINTER)
-        && vmmouse_enable();
+        && absolute_pointer_enable(tablet_pages);
     if absolute_mouse { serial_write(b"QEMU absolute mouse enabled\r\n"); }
     if drivers::installed(drivers::BRIDGE) { bridge_serial_init(); }
     let mut mouse = Mouse::new(info);
@@ -735,7 +757,7 @@ pub extern "sysv64" fn kernel_main(info_ptr: *const BootInfo) -> ! {
                     let found = match bit {
                         drivers::PS2_MOUSE => { mouse_ready = ps2_enable_mouse(); mouse_ready }
                         drivers::ABSOLUTE_POINTER => {
-                            absolute_mouse = mouse_ready && vmmouse_enable();
+                            absolute_mouse = mouse_ready && absolute_pointer_enable(tablet_pages);
                             absolute_mouse
                         }
                         drivers::BRIDGE => {
@@ -894,7 +916,7 @@ pub extern "sysv64" fn kernel_main(info_ptr: *const BootInfo) -> ! {
         compositor_present(info, if mouse_ready { Some(&mouse) } else { None });
         let controller_status = inb(0x64);
         let controller_input = controller_status & 1 != 0;
-        if controller_input || (absolute_mouse && vmmouse_pending()) {
+        if controller_input || (absolute_mouse && absolute_pointer_pending()) {
             let scan = if controller_input { inb(0x60) } else { 0 };
             if !controller_input || controller_status & 0x20 != 0 {
                 let click = mouse_ready && if absolute_mouse {

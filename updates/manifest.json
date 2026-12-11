@@ -4,14 +4,14 @@
     {
       "name": "KERNEL.ELF",
       "path": "KERNEL.ELF",
-      "size": 347312,
-      "sha256": "c71d71b313468dd01b8731fe8e053c813252893262b55fef97ecdc2d338138ef"
+      "size": 352152,
+      "sha256": "2f4c211d9753e87e19d3233fc828c8432f1d540a2c8ea724a904ae479a895d1f"
     }
   ],
   "loader": {
     "name": "BOOTX64.EFI",
     "path": "BOOTX64.EFI",
-    "size": 2304000,
-    "sha256": "18f02035b87441e8cb294976a097481a8c96f666d954954d006f4c3f2abf1413"
+    "size": 2309120,
+    "sha256": "e1407e313291b705183e31f19025155ac2033a650d2061f9c3fd4fa79b7460db"
   }
 }

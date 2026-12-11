@@ -141,8 +141,14 @@ as in the tests.
 
 The QEMU launcher enables an absolute pointer: the AOS cursor follows the
 Windows pointer when it enters the guest display, without clicking to capture
-the mouse. PS/2 relative input remains available when the virtual pointer is
-absent. In a manually captured QEMU window, Ctrl+Alt+G releases input.
+the mouse. The pointer is QEMU's USB tablet, which `run.py` attaches
+(`-usb -device usb-tablet`) and AOS drives through a small UHCI driver
+(`kernel/src/usbtablet.rs`). AOS falls back to QEMU's VMware-style vmmouse when
+there is no tablet, but avoid relying on it on Windows hosts: vmmouse asks
+QEMU for absolute mode from the CPU thread, and QEMU's window can deadlock if
+the host mouse moves at that moment (reproducible every time with
+`-display sdl`). The tablet's switch runs on QEMU's main thread. PS/2 relative
+input remains available when no absolute pointer is present. In a manually captured QEMU window, Ctrl+Alt+G releases input.
 
 On systems with nonstandard locations, set `QEMU_X64`, `AOS_UEFI_CODE` and
 `AOS_UEFI_VARS`. These are paths to QEMU and its EDK2 code and variable images.

@@ -169,6 +169,12 @@ def main():
     else:
         cmd += media_args(code, vars_image, boot_image=boot_image,
                           integrated=args.installed)
+    # QEMU's USB tablet is AOS's pointer: it switches QEMU's window to
+    # absolute mode on QEMU's main thread. (vmmouse does that switch on the CPU
+    # thread, which can deadlock QEMU's window on Windows; it stays a fallback.)
+    if "-usb" not in cmd:
+        cmd.append("-usb")
+    cmd += ["-device", "usb-tablet"]
     cmd += ["-serial", f"file:{serial.as_posix()}"]
     # COM2 bridge: AOS Update from GitHub.
     cmd += ["-serial", f"tcp:127.0.0.1:{BRIDGE_PORT},server=on,wait=off"]

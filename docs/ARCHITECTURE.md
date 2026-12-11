@@ -13,7 +13,8 @@ point, interrupts, input, compositor and shell; `gfx.rs` draws text and
 shapes; `storage.rs` contains ATA PIO and FAT12; `io.rs` wraps port I/O,
 the PS/2 controller and the serial port; `user.rs` runs ring-3 AIS64 code;
 `setup.rs` is the AOS Setup installer, `oobe.rs` the first-boot OOBE and
-user profile, `drivers.rs` the registry of drivers installed on first setup, `signin.rs`
+user profile, `drivers.rs` the registry of drivers installed on first setup, `usbtablet.rs`
+the UHCI driver for QEMU's USB tablet (the absolute pointer), `signin.rs`
 the Welcome sign-in screen, `write.rs` the Write document app, `esp.rs` the
 boot loader update on the EFI partition,
 and `update.rs` is AOS Update.

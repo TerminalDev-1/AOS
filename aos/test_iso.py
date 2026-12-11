@@ -70,6 +70,7 @@ def main():
         "-drive", f"if=pflash,unit=1,format=raw,file={vars_image.as_posix()}",
         "-cdrom", str(iso),
         "-serial", f"file:{serial.as_posix()}",
+        "-usb", "-device", "usb-tablet",    # the pointer run.py gives AOS
     ]
     with Machine(None, mem=256, cpu="qemu64", boot="d",
                  snapshot=False, extra=extra) as machine:
@@ -96,6 +97,7 @@ def main():
             time.sleep(.05)
         assert b"QEMU absolute mouse enabled" in serial.read_bytes(), \
             "QEMU absolute pointer integration did not initialize"
+        assert b"AOS USB tablet found" in serial.read_bytes(), "the USB tablet driver did not start"
         machine.screenshot(str(OUT / "iso-preview.png"))
         time.sleep(2)
         machine.screenshot(str(OUT / "iso-preview-stable.png"))
