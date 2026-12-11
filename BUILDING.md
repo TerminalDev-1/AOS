@@ -177,10 +177,12 @@ more), memory (under 90% in use), clock and pointer driver, with the uptime.
 ## Power use
 
 When there is nothing to do, the kernel halts the CPU (`hlt`) until the next
-interrupt: the 100 Hz timer, the keyboard (IRQ1) or the PS/2 mouse (IRQ12).
-The keyboard and mouse interrupts only wake the CPU; the main loop still reads
-their bytes. The USB tablet (QEMU) is polled at the timer rate. Before this
-the desktop loop spun one core at 100% all the time.
+timer interrupt. The PIT runs at 1000 Hz, so a halted CPU wakes within a
+millisecond to poll the keyboard, the PS/2 mouse and the USB tablet; the
+system tick (`TICKS`) still counts 100 per second. Only the timer line (IRQ0)
+of the legacy PIC is unmasked, which is the setup that is proven on the
+ThinkPad; the other lines have a harmless handler in case one fires
+spuriously. Before this the desktop loop spun one core at 100% all the time.
 
 ## Input
 

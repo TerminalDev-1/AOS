@@ -31,6 +31,7 @@ fn panic(_: &core::panic::PanicInfo) -> ! {
 }
 
 static TICKS: AtomicU64 = AtomicU64::new(0);
+static SUBTICKS: AtomicU64 = AtomicU64::new(0);
 // Where the user dragged the window, relative to its centred home position.
 static WINDOW_OFFSET_X: AtomicIsize = AtomicIsize::new(0);
 static WINDOW_OFFSET_Y: AtomicIsize = AtomicIsize::new(0);
@@ -503,8 +504,8 @@ aos_timer_isr:
     iretq
 "#);
 
-// Keyboard (IRQ1) and PS/2 mouse (IRQ12) only wake the CPU from `hlt`: the
-// main loop still reads the bytes from the controller itself.
+// Any legacy PIC line other than the timer is masked; this handler only
+// exists so a spurious interrupt returns harmlessly instead of faulting.
 core::arch::global_asm!(r#"
 .global aos_wake_isr
 aos_wake_isr:
@@ -523,8 +524,11 @@ unsafe extern "C" {
 
 #[unsafe(no_mangle)]
 extern "sysv64" fn aos_timer_tick(interrupted_cs: u64) -> u8 {
-    let now = TICKS.fetch_add(1, Ordering::Relaxed) + 1;
+    // The PIT runs at 1000 Hz so a halted CPU wakes every millisecond to
+    // poll the keyboard and mouse; TICKS still counts 100 per second.
     outb(0x20, 0x20);
+    if SUBTICKS.fetch_add(1, Ordering::Relaxed) % 10 != 9 { return 0; }
+    let now = TICKS.fetch_add(1, Ordering::Relaxed) + 1;
     user::timer_expired(now, interrupted_cs) as u8
 }
 
@@ -1608,8 +1612,8 @@ pub extern "sysv64" fn kernel_main(info_ptr: *const BootInfo) -> ! {
             }
             compositor_present(info, if mouse_ready { Some(&mouse) } else { None });
         }
-        // Nothing to do: halt until the next interrupt (timer, keyboard or
-        // mouse) instead of spinning, so the CPU idles and stays cool.
+        // Nothing to do: halt until the next timer interrupt (within 1 ms)
+        // instead of spinning, so the CPU idles and stays cool.
         if inb(0x64) & 1 == 0 && !(absolute_mouse && absolute_pointer_pending()) {
             let before = rdtsc();
             unsafe { asm!("sti", "hlt", options(nomem, nostack)) };
@@ -1738,14 +1742,13 @@ fn install_timer(frames: &mut FrameAllocator<'_>) -> Option<u64> {
         offset_high: (wake >> 32) as u32,
         ..gate
     };
-    for vector in [0x21, 0x2c] {
+    for vector in 0x21..0x30 {
         unsafe { ((table as *mut IdtEntry).add(vector)).write(wake_gate) };
     }
     let pointer = IdtPointer { limit: 4095, base: table };
     unsafe { asm!("lidt [{}]", in(reg) &pointer, options(readonly, nostack)) };
 
-    // Remap the legacy PIC to vectors 0x20..0x2f and unmask the timer (IRQ0),
-    // keyboard (IRQ1), cascade (IRQ2) and PS/2 mouse (IRQ12).
+    // Remap the legacy PIC to vectors 0x20..0x2f and unmask IRQ0 only.
     outb(0x20, 0x11);
     outb(0xa0, 0x11);
     outb(0x21, 0x20);
@@ -1754,10 +1757,10 @@ fn install_timer(frames: &mut FrameAllocator<'_>) -> Option<u64> {
     outb(0xa1, 0x02);
     outb(0x21, 0x01);
     outb(0xa1, 0x01);
-    outb(0x21, 0xf8);
-    outb(0xa1, 0xef);
+    outb(0x21, 0xfe);
+    outb(0xa1, 0xff);
     outb(0x43, 0x36);
-    let divisor = 11932u16;             // about 100 PIT ticks per second
+    let divisor = 1193u16;              // about 1000 PIT interrupts per second
     outb(0x40, divisor as u8);
     outb(0x40, (divisor >> 8) as u8);
     unsafe { asm!("sti", options(nomem, nostack)) };
