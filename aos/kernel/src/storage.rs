@@ -2,6 +2,55 @@
 //! FAT12 volume used for files and AIS programs.
 
 use super::*;
+use core::sync::atomic::AtomicU8;
+
+static DISK_MODEL: [AtomicU8; 40] = [const { AtomicU8::new(0) }; 40];
+
+/// Keeps the drive's model name from its IDENTIFY data (words 27-46, two
+/// ASCII characters per word, high byte first).
+pub(crate) fn remember_disk_model(word: &dyn Fn(usize) -> u16) {
+    for index in 0..20 {
+        let value = word(27 + index);
+        DISK_MODEL[2 * index].store((value >> 8) as u8, Ordering::Relaxed);
+        DISK_MODEL[2 * index + 1].store(value as u8, Ordering::Relaxed);
+    }
+}
+
+/// The drive's model name, trimmed; empty until the drive was identified.
+pub(crate) fn disk_model(out: &mut [u8; 40]) -> usize {
+    for (index, byte) in out.iter_mut().enumerate() {
+        let value = DISK_MODEL[index].load(Ordering::Relaxed);
+        *byte = if (0x20..0x7f).contains(&value) { value } else { b' ' };
+    }
+    let start = out.iter().position(|&b| b != b' ').unwrap_or(40);
+    out.copy_within(start.., 0);
+    let mut length = 40 - start;
+    while length > 0 && out[length - 1] == b' ' { length -= 1; }
+    length
+}
+
+/// The FAT12 volume's size and free space, in bytes.
+pub(crate) fn volume_space(root: RootInfo) -> Option<(u64, u64)> {
+    if root.sectors_per_cluster == 0 || root.volume_end_lba <= root.data_lba { return None; }
+    let clusters = (root.volume_end_lba - root.data_lba) / root.sectors_per_cluster;
+    let fat_sectors = root.fat_size.min(12) as usize;
+    let mut fat = [0u8; 12 * 512];
+    for sector in 0..fat_sectors {
+        let mut data = [0u8; 512];
+        if !ata_read_sector(root.fat_lba + sector as u32, &mut data) { return None; }
+        fat[sector * 512..sector * 512 + 512].copy_from_slice(&data);
+    }
+    let entries = (fat_sectors * 512 * 2 / 3) as u32;
+    let mut free = 0u64;
+    for cluster in 2..(clusters + 2).min(entries) {
+        let at = (cluster * 3 / 2) as usize;
+        let pair = u16::from_le_bytes([fat[at], fat[at + 1]]);
+        let value = if cluster & 1 == 0 { pair & 0x0fff } else { pair >> 4 };
+        if value == 0 { free += 1; }
+    }
+    let cluster_bytes = root.sectors_per_cluster as u64 * 512;
+    Some((clusters as u64 * cluster_bytes, free * cluster_bytes))
+}
 
 #[derive(Clone, Copy)]
 pub(crate) struct RootInfo {
@@ -468,6 +517,7 @@ fn ide_identify_sectors() -> Option<u32> {
         if status & 0x88 == 0x08 {
             let mut words = [0u16; 256];
             for word in words.iter_mut() { *word = inw(0x1f0); }
+            remember_disk_model(&|index| words[index]);
             let sectors = words[60] as u32 | (words[61] as u32) << 16;
             return (sectors != 0).then_some(sectors);
         }

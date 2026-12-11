@@ -152,14 +152,14 @@ def main():
                 "taskbar kept changing after selecting an app"
         machine.key("ret")
         time.sleep(.4)
-        machine.screenshot(str(OUT / "iso-notes-preview.png"))
-        with Image.open(OUT / "iso-notes-preview.png") as notes:
-            assert notes.crop(taskbar_box).tobytes() != changed_taskbar, \
+        machine.screenshot(str(OUT / "iso-write-preview.png"))
+        with Image.open(OUT / "iso-write-preview.png") as opened:
+            assert opened.crop(taskbar_box).tobytes() != changed_taskbar, \
                 "taskbar did not update its running application indicator"
         machine.type("iso note")
         machine.key("ctrl", "s")
         time.sleep(.5)
-        assert b"AOS Notes saved to FAT12" in serial.read_bytes(), \
+        assert b"AOS Write saved DOCUMENT.TXT" in serial.read_bytes(), \
             "ISO live session could not write to RAM disk"
         move(width - 1, height - 1)
         time.sleep(.1)
@@ -203,7 +203,7 @@ def main():
         machine.key("ret")
         wait_log(b"AOS window reopened")
         machine.key("ctrl", "s")
-        wait_log(b"AOS Notes saved to FAT12", 2)
+        wait_log(b"AOS Write saved DOCUMENT.TXT", 2)
         click(normal_x + normal_width - 31, normal_y + 24)
         wait_log(b"AOS window closed")
         machine.key("ret")
@@ -214,6 +214,38 @@ def main():
         assert serial.read_bytes().count(b"AOS window reopened") >= 2, \
             "closed app could not reopen from its taskbar selection"
         machine.screenshot(str(OUT / "window-controls-preview.png"))
+
+        # Drag the window by its title bar.
+        move(normal_x + 120, normal_y + 24)
+        time.sleep(.1)
+        machine.qmp("input-send-event", events=[{"type": "btn", "data": {
+            "button": "left", "down": True}}])
+        for step in range(1, 11):
+            move(normal_x + 120 - step * 15, normal_y + 24 + step * 6)
+            time.sleep(.05)
+        time.sleep(.2)
+        machine.qmp("input-send-event", events=[{"type": "btn", "data": {
+            "button": "left", "down": False}}])
+        wait_log(b"AOS window moved")
+        time.sleep(.3)
+        machine.screenshot(str(OUT / "window-dragged-preview.png"))
+        with Image.open(OUT / "window-dragged-preview.png") as dragged:
+            dragged = dragged.convert("RGB")
+            # The title bar is now 150 px left and 60 px down.
+            assert dragged.getpixel((normal_x - 150 + 200, normal_y + 60 + 30)) == (235, 242, 252), \
+                "the window title bar did not follow the drag"
+        # Put it back where the remaining clicks expect it.
+        move(normal_x - 30, normal_y + 84)
+        time.sleep(.1)
+        machine.qmp("input-send-event", events=[{"type": "btn", "data": {
+            "button": "left", "down": True}}])
+        for step in range(1, 11):
+            move(normal_x - 30 + step * 15, normal_y + 84 - step * 6)
+            time.sleep(.05)
+        time.sleep(.2)
+        machine.qmp("input-send-event", events=[{"type": "btn", "data": {
+            "button": "left", "down": False}}])
+        wait_log(b"AOS window moved", 2)
 
         machine.key("meta_l")
         wait_log(b"AOS Start menu opened")
@@ -239,13 +271,15 @@ def main():
         wait_log(b"AOS Start launched: Write")
         machine.type("aos write")
         machine.key("ctrl", "s")
-        wait_log(b"AOS Write saved DOCUMENT.TXT")
+        wait_log(b"AOS Write saved DOCUMENT.TXT", 3)
         machine.screenshot(str(OUT / "aos-desktop-preview.png"))
         click(28, height - 28)
         wait_log(b"AOS Start menu opened", 2)
         menu_y = height - 56 - min(572, height - 72)
         click(470, menu_y + 198)
-        wait_log(b"AOS Start launched: Notes")
+        wait_log(b"AOS Start launched: System Health")
+        time.sleep(1.3)
+        machine.screenshot(str(OUT / "system-health-preview.png"))
         click(28, height - 28)
         wait_log(b"AOS Start menu opened", 3)
         click(455, height - 85)
@@ -257,10 +291,10 @@ def main():
         wait_log(b"AOS Start menu opened", 4)
         click(width - 100, height - 150)
         wait_log(b"AOS Start menu dismissed")
-        click(344, height - 28)
+        click(72 + 4 * 56 + 28, height - 28)
         wait_log(b"AOS taskbar minimized window")
-        click(344, height - 28)
-        wait_log(b"Mouse taskbar application: 0000000000000001", 2)
+        click(72 + 4 * 56 + 28, height - 28)
+        wait_log(b"Mouse taskbar application: 0000000000000002")
         machine.key("ctrl", "esc")
         wait_log(b"AOS Start menu opened", 5)
         machine.key("esc")

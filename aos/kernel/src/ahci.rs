@@ -238,6 +238,7 @@ pub(crate) fn enable(command_page: u64, buffer_page: u64) -> bool {
             let lba28 = word(60) | word(61) << 16;
             let sectors = if lba48 != 0 { lba48 } else { lba28 };
             if sectors != 0 {
+                super::storage::remember_disk_model(&|index| word(index) as u16);
                 SECTORS.store(sectors.min(u32::MAX as u64) as u32, Ordering::Relaxed);
                 serial_write(b"AOS AHCI disk found on SATA port 0x");
                 serial_hex(port);

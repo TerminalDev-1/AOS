@@ -55,7 +55,7 @@ ready", which installs the other drivers, then asks for the country or region
 then "Hi, <name>" and "We're getting things ready for you". The answers are
 saved to `SETTINGS.CFG` on the data volume and the marker is cleared. The name
 appears in the Start menu, the terminal prompt becomes `name@device`
-(`whoami`, `neofetch`), and System shows the device name and region.
+(`whoami`, `neofetch`), and System Health shows the device name.
 
 ## Accounts and sign-in
 
@@ -65,7 +65,7 @@ standard user). Every later boot of the installed disk opens on a Welcome
 sign-in screen: the account picture, name and role over the dimmed wallpaper,
 with the account already chosen, so Sign in (or Enter) signs in, shows
 "Welcome" and opens the desktop. Only an administrator can install updates or
-run Test update. The Start menu and System show the account and its role;
+run Test update. The Start menu shows the account and its role;
 `groups` in Terminal prints `administrators users` for an administrator.
 
 ## Write
@@ -156,6 +156,31 @@ VGA also rounds a 1366-pixel width to 1360 while its firmware still writes
 SATA disk through an AHCI controller (`kernel/src/ahci.rs`), the mode most PCs
 run SATA in, and falls back to the legacy IDE interface when there is none.
 NVMe drives are not supported yet: Setup reports "We couldn't find any drives".
+
+## Desktop
+
+The taskbar holds Start and Files, Write, Terminal, Programs and System
+Health. Start has the only search box; type as soon as it opens (a caret
+blinks in the box). Drag a window by its title bar to move it; it stays on
+screen between the top bar and the taskbar.
+
+**Files** has a navigation pane with Home and This PC: the AOS drive
+(`AOS (C:)`, or `AOS Live (RAM)` in the live session) with a bar and the free
+and total space of its FAT12 volume.
+
+**System Health** shows, refreshed every second: processor load (the share of
+time AOS was not halted waiting for input), memory in use (what the loader
+holds plus the pages the kernel allocated), the volume's free space, the
+disk's model and size, and checks for the disk, volume, free space (10% or
+more), memory (under 90% in use), clock and pointer driver, with the uptime.
+
+## Power use
+
+When there is nothing to do, the kernel halts the CPU (`hlt`) until the next
+interrupt: the 100 Hz timer, the keyboard (IRQ1) or the PS/2 mouse (IRQ12).
+The keyboard and mouse interrupts only wake the CPU; the main loop still reads
+their bytes. The USB tablet (QEMU) is polled at the timer rate. Before this
+the desktop loop spun one core at 100% all the time.
 
 ## Input
 

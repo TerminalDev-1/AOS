@@ -14,7 +14,7 @@ ROOT_SECTORS = ROOT_ENTRIES * 32 // SECTOR
 DATA_SECTOR = 1 + 2 * FAT_SECTORS + ROOT_SECTORS
 README = (b"AOS\r\n===\r\n\r\n"
           b"AOS is a 64-bit UEFI operating system.\r\n"
-          b"Open Files, Notes, Write, Terminal or Programs from Start or the taskbar.\r\n"
+          b"Open Files, Write, Terminal, Programs or System Health from Start or the taskbar.\r\n"
           b"Terminal commands: help, dir, type NAME, ver, mem.\r\n")
 
 

@@ -89,8 +89,8 @@ def main():
             "File Manager did not read text inside a folder"
         m.key("esc")
         m.key("esc")
-        # Cursor starts at screen centre. Move into the Notes taskbar button.
-        for axis, distance in (("x", 260 + 56 + 28 - 640), ("y", 800 - 28 - 400)):
+        # Cursor starts at screen centre. Move into the Write taskbar button.
+        for axis, distance in (("x", 72 + 56 + 28 - 640), ("y", 800 - 28 - 400)):
             while distance:
                 value = max(-100, min(100, distance))
                 m.qmp("input-send-event", events=[{"type": "rel", "data": {
@@ -102,8 +102,8 @@ def main():
         m.qmp("input-send-event", events=[{"type": "btn", "data": {
             "button": "left", "down": False}}])
         time.sleep(.6)
-        assert b"Mouse taskbar application: 0000000000000001" in serial.read_bytes(), \
-            "mouse click did not open the Notes taskbar button"
+        assert b"Mouse taskbar application: 0000000000000007" in serial.read_bytes(), \
+            "mouse click did not open the Write taskbar button"
         m.key("esc")
         m.key("ret")
         time.sleep(.3)
@@ -114,8 +114,8 @@ def main():
         m.key("right")
         m.key("ret")
         time.sleep(.3)
-        assert b"Taskbar application selected: 0000000000000001" in serial.read_bytes(), \
-            "kernel keyboard input did not select the Notes tile"
+        assert b"Taskbar application selected: 0000000000000007" in serial.read_bytes(), \
+            "kernel keyboard input did not select the Write tile"
         note_text = "aos note" + "x" * 510 + "END"
         m.type("aos note")
         for _ in range(510):
@@ -124,10 +124,11 @@ def main():
         time.sleep(2)
         m.key("ctrl", "s")
         time.sleep(2)
-        assert b"AOS Notes saved to FAT12" in serial.read_bytes(), \
-            "kernel did not save Notes"
+        assert b"AOS Write saved DOCUMENT.TXT" in serial.read_bytes(), \
+            "kernel did not save a multi-cluster Write document"
+        m.key("esc")                        # Leave Write (it uses the arrows) for Files
         m.key("right")
-        m.key("right")
+        m.key("right")                      # Files -> Write -> Terminal
         m.key("ret")
         m.type("dir")
         m.key("ret")
@@ -138,8 +139,7 @@ def main():
         m.key("ret")
         time.sleep(.3)
         m.screenshot(str(OUT / "linux-terminal-preview.png"))
-        m.key("right")
-        m.key("right")
+        m.key("right")                      # Terminal -> Programs
         m.key("ret")
         m.key("ret")
         time.sleep(.3)
@@ -148,6 +148,7 @@ def main():
         m.key("left")
         m.key("left")                       # Programs -> Terminal -> Write
         m.key("ret")
+        m.key("home")                       # Insert in front of the saved text.
         m.type("abc")
         m.key("left")
         m.type("X")
@@ -157,8 +158,8 @@ def main():
             "AOS Write did not save its document"
         m.screenshot(str(OUT / "write-preview.png"))
         m.key("esc")
-        for _ in range(4):
-            m.key("right")                  # Clamps on Programs, the last tile.
+        for _ in range(3):
+            m.key("right")                  # Files -> Write -> Terminal -> Programs
         m.key("ret")
         time.sleep(.5)
         m.key("down")
@@ -200,13 +201,14 @@ def main():
         root_size = struct.unpack_from("<H", boot, 17)[0] * 32
         volume.seek(root_lba * 512)
         root = volume.read(root_size)
-        at = root.find(b"NOTES   TXT")
-        assert at >= 0, "Notes directory entry missing after save"
+        at = root.find(b"DOCUMENTTXT")
+        assert at >= 0, "Write document directory entry missing after save"
+        note_text = "abXc" + note_text
         cluster = struct.unpack_from("<H", root, at + 26)[0]
         size = struct.unpack_from("<I", root, at + 28)[0]
         data_lba = root_lba + (root_size + 511) // 512
         volume.seek((data_lba + cluster - 2) * 512)
-        assert size == len(note_text), "saved Notes size is incorrect"
+        assert size == len(note_text), "saved document size is incorrect"
         first = volume.read(512)
         fat_size = struct.unpack_from("<H", boot, 22)[0]
         volume.seek((DATA_PARTITION_START + reserved) * 512)
@@ -214,17 +216,10 @@ def main():
         offset = cluster * 3 // 2
         pair = int.from_bytes(fat[offset:offset + 2], "little")
         next_cluster = pair >> 4 if cluster & 1 else pair & 0xfff
-        assert 2 <= next_cluster < 0xff8, "Notes has no second FAT12 cluster"
+        assert 2 <= next_cluster < 0xff8, "the document has no second FAT12 cluster"
         volume.seek((data_lba + next_cluster - 2) * 512)
         assert (first + volume.read(size - 512)) == note_text.encode(), \
-            "multi-cluster Notes content missing"
-        document_at = root.find(b"DOCUMENTTXT")
-        assert document_at >= 0, "AOS Write document missing"
-        document_cluster = struct.unpack_from("<H", root, document_at + 26)[0]
-        document_size = struct.unpack_from("<I", root, document_at + 28)[0]
-        volume.seek((data_lba + document_cluster - 2) * 512)
-        assert volume.read(document_size) == b"abXc", \
-            "AOS Write insertion or save failed"
+            "AOS Write insertion or multi-cluster save failed"
     with boot_image.open("rb") as installed:
         installed.seek(DATA_PARTITION_START * 512)
         saved_volume = installed.read(data_image.stat().st_size)

@@ -4,7 +4,7 @@
 use boot_protocol::BootInfo;
 use core::arch::asm;
 use core::ptr::{copy_nonoverlapping, read_unaligned, write_bytes, write_volatile};
-use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicIsize, AtomicU8, AtomicU64, AtomicUsize, Ordering};
 
 mod gfx;
 mod ahci;
@@ -31,9 +31,23 @@ fn panic(_: &core::panic::PanicInfo) -> ! {
 }
 
 static TICKS: AtomicU64 = AtomicU64::new(0);
+// Where the user dragged the window, relative to its centred home position.
+static WINDOW_OFFSET_X: AtomicIsize = AtomicIsize::new(0);
+static WINDOW_OFFSET_Y: AtomicIsize = AtomicIsize::new(0);
+// The blinking text caret in the Start search box.
+static START_CARET: AtomicBool = AtomicBool::new(true);
+// System Health figures: CPU busy percentage over the last second (time not
+// spent halted), memory in use, and the pointer driver that is running.
+static CPU_LOAD: AtomicU64 = AtomicU64::new(0);
+static MEMORY_USABLE_PAGES: AtomicU64 = AtomicU64::new(0);
+static MEMORY_LOADER_PAGES: AtomicU64 = AtomicU64::new(0);
+static FRAMES_USED: AtomicU64 = AtomicU64::new(0);
+static POINTER_KIND: AtomicUsize = AtomicUsize::new(0);
+static DISK_CHECKED: AtomicBool = AtomicBool::new(false);
+static DISK_BYTES: AtomicU64 = AtomicU64::new(0);
 static TASKBAR_FOCUS: AtomicU64 = AtomicU64::new(0);
 const TASKBAR_TILE: usize = 56;
-const TASKBAR_APPS_X: usize = 260;
+const TASKBAR_APPS_X: usize = 72;
 const TASKBAR_BUFFER_HEIGHT: usize = 56;
 
 // Fast RAM compositor buffers (allocated dynamically from UEFI conventional memory).
@@ -61,8 +75,8 @@ static START_POWER_OPEN: AtomicBool = AtomicBool::new(false);
 const START_BACKING_SIDE: usize = 640;
 static START_BACKING_VALID: AtomicBool = AtomicBool::new(false);
 const WINDOW_BUTTON_WIDTH: usize = 46;
-// Decluttered taskbar: core desktop apps only (System & Power live in Start).
-const TASKBAR_APPS: [usize; 5] = [0, 1, 7, 3, 5];
+// Taskbar: Files, Write, Terminal, Programs and System Health.
+const TASKBAR_APPS: [usize; 5] = [0, 7, 3, 5, 2];
 
 fn taskbar_slot_of(app: usize) -> Option<usize> {
     TASKBAR_APPS.iter().position(|&id| id == app)
@@ -478,8 +492,22 @@ aos_timer_isr:
     iretq
 "#);
 
+// Keyboard (IRQ1) and PS/2 mouse (IRQ12) only wake the CPU from `hlt`: the
+// main loop still reads the bytes from the controller itself.
+core::arch::global_asm!(r#"
+.global aos_wake_isr
+aos_wake_isr:
+    push rax
+    mov al, 0x20
+    out 0xa0, al
+    out 0x20, al
+    pop rax
+    iretq
+"#);
+
 unsafe extern "C" {
     fn aos_timer_isr();
+    fn aos_wake_isr();
 }
 
 #[unsafe(no_mangle)]
@@ -523,6 +551,7 @@ pub extern "sysv64" fn kernel_main(info_ptr: *const BootInfo) -> ! {
     serial_hex(info.memory_map_size as u64);
     serial_write(b"\r\n");
 
+    record_memory(info);
     let mut frames = FrameAllocator::new(info);
     let page_tables = install_identity_paging(&mut frames);
     if let Some(root) = page_tables {
@@ -604,6 +633,7 @@ pub extern "sysv64" fn kernel_main(info_ptr: *const BootInfo) -> ! {
     let mut absolute_mouse = mouse_ready && drivers::installed(drivers::ABSOLUTE_POINTER)
         && absolute_pointer_enable(tablet_pages);
     if absolute_mouse { serial_write(b"QEMU absolute mouse enabled\r\n"); }
+    note_pointer(mouse_ready, absolute_mouse);
     if drivers::installed(drivers::BRIDGE) { bridge_serial_init(); }
     let mut mouse = Mouse::new(info);
     if mouse_ready { mouse.draw(info); }
@@ -616,9 +646,6 @@ pub extern "sysv64" fn kernel_main(info_ptr: *const BootInfo) -> ! {
     let mut program_selection = 0usize;
     let mut opened_file: Option<FileEntry> = None;
     let mut file_buffer = [0u8; 4096];
-    let mut note_buffer = [0u8; 4096];
-    let mut note_length = disk.and_then(|root| find_file(root, b"NOTES   TXT")
-        .map(|file| read_file(root, file, &mut note_buffer))).unwrap_or(0);
     let mut write_buffer = [0u8; 4096];
     let mut write_length = disk.and_then(|root| find_file(root, b"DOCUMENTTXT")
         .map(|file| read_file(root, file, &mut write_buffer))).unwrap_or(0);
@@ -637,7 +664,14 @@ pub extern "sysv64" fn kernel_main(info_ptr: *const BootInfo) -> ! {
     let mut program_output = [0u8; 256];
     let mut ctrl = false;
     let mut shift = false;
-    let mut notes_dirty = false;
+    let mut window_drag: Option<(isize, isize)> = None;
+    let mut window_moved = false;
+    let mut drag_redraw = false;
+    let mut caret_tick = 0u64;
+    let mut health_tick = 0u64;
+    let mut meter_tick = 0u64;
+    let mut meter_start = rdtsc();
+    let mut halted_cycles = 0u64;
     let mut write_dirty = false;
     let mut write_modified = false;
     const UPDATE_PAGES: usize = 256;
@@ -687,7 +721,6 @@ pub extern "sysv64" fn kernel_main(info_ptr: *const BootInfo) -> ! {
                     render_file_view(info, file,
                         &file_buffer[..(file.size as usize).min(file_buffer.len())]);
                 },
-                1 => render_notes(info, &note_buffer[..note_length], false),
                 7 => write::render(info, &write_buffer[..write_length], write_cursor, write_modified),
                 5 => render_program_list(info, disk, program_selection),
                 3 => render_terminal(info, &terminal_output[..terminal_output_length],
@@ -744,9 +777,14 @@ pub extern "sysv64" fn kernel_main(info_ptr: *const BootInfo) -> ! {
                 oobe::Action::InstallDriver(index) => {
                     let (bit, name, _) = drivers::INSTALLABLE[index];
                     let found = match bit {
-                        drivers::PS2_MOUSE => { mouse_ready = ps2_enable_mouse(); mouse_ready }
+                        drivers::PS2_MOUSE => {
+                            mouse_ready = ps2_enable_mouse();
+                            note_pointer(mouse_ready, absolute_mouse);
+                            mouse_ready
+                        }
                         drivers::ABSOLUTE_POINTER => {
                             absolute_mouse = mouse_ready && absolute_pointer_enable(tablet_pages);
+                            note_pointer(mouse_ready, absolute_mouse);
                             absolute_mouse
                         }
                         drivers::BRIDGE => {
@@ -916,6 +954,19 @@ pub extern "sysv64" fn kernel_main(info_ptr: *const BootInfo) -> ! {
                 let click = mouse_ready && if absolute_mouse {
                     mouse.absolute_event(info)
                 } else { mouse.packet_byte(scan, info) };
+                if let Some((grab_x, grab_y)) = window_drag {
+                    if !mouse.left_down {
+                        window_drag = None;
+                        if window_moved { serial_write(b"AOS window moved\r\n"); }
+                    } else {
+                        let before = window_rect(info);
+                        move_window_to(info, mouse.x as isize - grab_x, mouse.y as isize - grab_y);
+                        if window_rect(info) != before {
+                            window_moved = true;
+                            drag_redraw = true;
+                        }
+                    }
+                }
                 if click && signin_open {
                     mouse.erase(info);
                     let action = aos_signin.click(info, mouse.x, mouse.y);
@@ -966,8 +1017,10 @@ pub extern "sysv64" fn kernel_main(info_ptr: *const BootInfo) -> ! {
                 if click {
                     let taskbar_y = info.height - TASKBAR_BUFFER_HEIGHT;
                     if mouse.y >= taskbar_y && mouse.x < TASKBAR_APPS_X - 8 {
-                        let open = mouse.x >= 56 || !START_OPEN.load(Ordering::Relaxed);
+                        let open = !START_OPEN.load(Ordering::Relaxed);
                         START_OPEN.store(open, Ordering::Relaxed);
+                        START_CARET.store(true, Ordering::Relaxed);
+                        caret_tick = TICKS.load(Ordering::Relaxed);
                         START_POWER_OPEN.store(false, Ordering::Relaxed);
                         start_query_length = 0;
                         start_selection = 0;
@@ -1063,6 +1116,15 @@ pub extern "sysv64" fn kernel_main(info_ptr: *const BootInfo) -> ! {
                         mouse.draw(info);
                         continue;
                     }
+                    // Drag the window by its title bar.
+                    if WINDOW_VISIBLE.load(Ordering::Relaxed) && !WINDOW_MAXIMIZED.load(Ordering::Relaxed)
+                        && mouse.y >= wy && mouse.y < wy + 48
+                        && mouse.x >= wx && mouse.x < controls_x {
+                        window_drag = Some((mouse.x as isize - wx as isize,
+                                            mouse.y as isize - wy as isize));
+                        window_moved = false;
+                        continue;
+                    }
                     if mouse.y >= taskbar_y
                         && mouse.x >= TASKBAR_APPS_X && mouse.x < TASKBAR_APPS_X + TASKBAR_APPS.len() * TASKBAR_TILE
                     {
@@ -1082,9 +1144,19 @@ pub extern "sysv64" fn kernel_main(info_ptr: *const BootInfo) -> ! {
                         serial_hex(active as u64);
                         serial_write(b"\r\n");
                     } else if WINDOW_VISIBLE.load(Ordering::Relaxed) && active == 0 {
-                        let (wx, wy, ww, wh) = window_rect(info);
-                        // Clickable "< Back" button in Files toolbar
-                        if mouse.y >= wy + 60 && mouse.y < wy + 88 && mouse.x >= wx + 22 && mouse.x < wx + 94 {
+                        let (window_x, wy, window_w, wh) = window_rect(info);
+                        // The listing sits right of the navigation pane; an
+                        // opened text file uses the whole window.
+                        let side = if opened_file.is_some() { 0 } else { files_sidebar_width(window_w) };
+                        let (wx, ww) = (window_x + side, window_w - side);
+                        if side > 0 && mouse.x >= window_x + 12 && mouse.x < wx - 8
+                            && mouse.y >= wy + 62 && mouse.y < wy + 92 {
+                            directory_depth = 0;
+                            current_directory = 0;
+                            file_selection = 0;
+                            render_file_listing(info, disk, file_selection, current_directory);
+                            serial_write(b"AOS Files opened Home\r\n");
+                        } else if mouse.y >= wy + 60 && mouse.y < wy + 88 && mouse.x >= wx + 22 && mouse.x < wx + 94 {
                             if opened_file.take().is_some() {
                                 render_file_listing(info, disk, file_selection, current_directory);
                             } else if directory_depth > 0 {
@@ -1161,6 +1233,8 @@ pub extern "sysv64" fn kernel_main(info_ptr: *const BootInfo) -> ! {
                 if scan == 0x5b || scan == 0x5c || (ctrl && scan == 0x01) {
                     let open = !START_OPEN.load(Ordering::Relaxed);
                     START_OPEN.store(open, Ordering::Relaxed);
+                    START_CARET.store(true, Ordering::Relaxed);
+                    caret_tick = TICKS.load(Ordering::Relaxed);
                     start_query_length = 0;
                     start_selection = 0;
                     mouse.erase(info);
@@ -1202,6 +1276,8 @@ pub extern "sysv64" fn kernel_main(info_ptr: *const BootInfo) -> ! {
                             }
                         }
                     }
+                    START_CARET.store(true, Ordering::Relaxed);
+                    caret_tick = TICKS.load(Ordering::Relaxed);
                     if START_OPEN.load(Ordering::Relaxed) {
                         render_start_menu(info, &start_query[..start_query_length], start_selection);
                     }
@@ -1223,18 +1299,6 @@ pub extern "sysv64" fn kernel_main(info_ptr: *const BootInfo) -> ! {
                         }
                         _ => {}
                     }
-                    continue;
-                }
-                if active == 1 && ctrl && scan == 0x1f {
-                    let saved = disk.is_some_and(|root| save_text(root, b"NOTES   TXT",
-                        &note_buffer[..note_length]));
-                    if saved {
-                        disk = read_root_info();
-                        serial_write(b"AOS Notes saved to FAT12\r\n");
-                    } else {
-                        serial_write(b"AOS Notes save failed\r\n");
-                    }
-                    render_notes(info, &note_buffer[..note_length], saved);
                     continue;
                 }
                 if active == 7 && selected == 7 {
@@ -1282,21 +1346,6 @@ pub extern "sysv64" fn kernel_main(info_ptr: *const BootInfo) -> ! {
                             write_dirty = true;
                             continue;
                         }
-                    }
-                }
-                if active == 1 && selected == 1 {
-                    if scan == 0x0e {
-                        note_length = note_length.saturating_sub(1);
-                    } else if scan == 0x1c && note_length < note_buffer.len() {
-                        note_buffer[note_length] = b'\n'; note_length += 1;
-                    } else if let Some(letter) = scan_to_ascii(scan, shift) {
-                        if note_length < note_buffer.len() {
-                            note_buffer[note_length] = letter; note_length += 1;
-                        }
-                    }
-                    if scan == 0x0e || scan == 0x1c || scan_to_ascii(scan, shift).is_some() {
-                        notes_dirty = true;
-                        continue;
                     }
                 }
                 if active == 3 && selected == 3 {
@@ -1399,9 +1448,7 @@ pub extern "sysv64" fn kernel_main(info_ptr: *const BootInfo) -> ! {
                             active = selected;
                             opened_file = None;
                             render_window(info, active, disk, file_selection, current_directory);
-                            if active == 1 {
-                                render_notes(info, &note_buffer[..note_length], false);
-                            } else if active == 7 {
+                            if active == 7 {
                                 write::render(info, &write_buffer[..write_length], write_cursor, write_modified);
                             } else if active == 5 {
                                 render_program_list(info, disk, program_selection);
@@ -1508,10 +1555,26 @@ pub extern "sysv64" fn kernel_main(info_ptr: *const BootInfo) -> ! {
             compositor_present(info, if mouse_ready { Some(&mouse) } else { None });
         } else if now.wrapping_sub(last_frame) >= 2 {
             last_frame = now;
-            if notes_dirty && active == 1 && WINDOW_VISIBLE.load(Ordering::Relaxed)
-                && !START_OPEN.load(Ordering::Relaxed) {
-                render_notes(info, &note_buffer[..note_length], false);
-                notes_dirty = false;
+            let shell_free = WINDOW_VISIBLE.load(Ordering::Relaxed)
+                && !START_OPEN.load(Ordering::Relaxed);
+            if drag_redraw && shell_free {
+                drag_redraw = false;
+                mouse.erase(info);
+                redraw_current_window!();
+                mouse.draw(info);
+            }
+            if active == 2 && shell_free && now.wrapping_sub(health_tick) >= 100 {
+                health_tick = now;
+                mouse.erase(info);
+                render_system_health(info, disk);
+                mouse.draw(info);
+            }
+            if START_OPEN.load(Ordering::Relaxed) && now.wrapping_sub(caret_tick) >= 53 {
+                caret_tick = now;
+                START_CARET.store(!START_CARET.load(Ordering::Relaxed), Ordering::Relaxed);
+                mouse.erase(info);
+                render_start_menu(info, &start_query[..start_query_length], start_selection);
+                mouse.draw(info);
             }
             if write_dirty && active == 7 && WINDOW_VISIBLE.load(Ordering::Relaxed)
                 && !START_OPEN.load(Ordering::Relaxed) {
@@ -1531,7 +1594,22 @@ pub extern "sysv64" fn kernel_main(info_ptr: *const BootInfo) -> ! {
             }
             compositor_present(info, if mouse_ready { Some(&mouse) } else { None });
         }
-        core::hint::spin_loop();
+        // Nothing to do: halt until the next interrupt (timer, keyboard or
+        // mouse) instead of spinning, so the CPU idles and stays cool.
+        if inb(0x64) & 1 == 0 && !(absolute_mouse && absolute_pointer_pending()) {
+            let before = rdtsc();
+            unsafe { asm!("sti", "hlt", options(nomem, nostack)) };
+            halted_cycles += rdtsc().wrapping_sub(before);
+        }
+        let tick = TICKS.load(Ordering::Relaxed);
+        if tick.wrapping_sub(meter_tick) >= 100 {
+            let stamp = rdtsc();
+            let total = stamp.wrapping_sub(meter_start).max(1);
+            CPU_LOAD.store(100 - (halted_cycles.min(total) * 100 / total), Ordering::Relaxed);
+            meter_tick = tick;
+            meter_start = stamp;
+            halted_cycles = 0;
+        }
     }
 }
 
@@ -1553,6 +1631,7 @@ impl<'a> FrameAllocator<'a> {
                 let page = self.next;
                 self.next += 4096;
                 self.remaining -= 1;
+                FRAMES_USED.fetch_add(1, Ordering::Relaxed);
                 unsafe { write_bytes(page as *mut u8, 0, 4096) };
                 return Some(page);
             }
@@ -1582,6 +1661,7 @@ impl<'a> FrameAllocator<'a> {
                 let base = self.next;
                 self.next += needed * 4096;
                 self.remaining -= needed;
+                FRAMES_USED.fetch_add(needed, Ordering::Relaxed);
                 unsafe { write_bytes(base as *mut u8, 0, count * 4096) };
                 return Some(base);
             }
@@ -1637,10 +1717,21 @@ fn install_timer(frames: &mut FrameAllocator<'_>) -> Option<u64> {
         reserved: 0,
     };
     unsafe { ((table as *mut IdtEntry).add(0x20)).write(gate) };
+    let wake = aos_wake_isr as *const () as usize as u64;
+    let wake_gate = IdtEntry {
+        offset_low: wake as u16,
+        offset_mid: (wake >> 16) as u16,
+        offset_high: (wake >> 32) as u32,
+        ..gate
+    };
+    for vector in [0x21, 0x2c] {
+        unsafe { ((table as *mut IdtEntry).add(vector)).write(wake_gate) };
+    }
     let pointer = IdtPointer { limit: 4095, base: table };
     unsafe { asm!("lidt [{}]", in(reg) &pointer, options(readonly, nostack)) };
 
-    // Remap the legacy PIC to vectors 0x20..0x2f and unmask IRQ0 only.
+    // Remap the legacy PIC to vectors 0x20..0x2f and unmask the timer (IRQ0),
+    // keyboard (IRQ1), cascade (IRQ2) and PS/2 mouse (IRQ12).
     outb(0x20, 0x11);
     outb(0xa0, 0x11);
     outb(0x21, 0x20);
@@ -1649,8 +1740,8 @@ fn install_timer(frames: &mut FrameAllocator<'_>) -> Option<u64> {
     outb(0xa1, 0x02);
     outb(0x21, 0x01);
     outb(0xa1, 0x01);
-    outb(0x21, 0xfe);
-    outb(0xa1, 0xff);
+    outb(0x21, 0xf8);
+    outb(0xa1, 0xef);
     outb(0x43, 0x36);
     let divisor = 11932u16;             // about 100 PIT ticks per second
     outb(0x40, divisor as u8);
@@ -1659,9 +1750,9 @@ fn install_timer(frames: &mut FrameAllocator<'_>) -> Option<u64> {
     Some(table)
 }
 
-/// App 4 was the Store, which has been removed; its slot stays empty so the
-/// other app ids keep their numbers.
-const LABELS: [&str; 10] = ["Files", "Notes", "System", "Terminal", "", "Programs", "Power",
+/// Apps 1 (Notes, replaced by Write) and 4 (the Store) have been removed;
+/// their slots stay empty so the other app ids keep their numbers.
+const LABELS: [&str; 10] = ["Files", "", "System Health", "Terminal", "", "Programs", "Power",
                             "Write", "Update", "Install AOS"];
 const APP_COLOURS: [[u8; 3]; 10] = [
     [71, 148, 244], [245, 178, 75], [105, 145, 218], [38, 53, 86],
@@ -1770,13 +1861,40 @@ fn paint_wallpaper_region(info: &BootInfo, x: usize, y: usize,
     }
 }
 
+/// The window's size and its centred home position.
+fn window_home(info: &BootInfo) -> (usize, usize, usize, usize) {
+    let width = (info.width * 3 / 5).min(780);
+    let height = (info.height * 3 / 5).min(480);
+    ((info.width - width) / 2, (info.height - height) / 2 - 12, width, height)
+}
+
+/// Keeps a window at (x, y) entirely on screen, between the top bar and the
+/// taskbar.
+fn clamp_window(info: &BootInfo, x: isize, y: isize) -> (usize, usize) {
+    let (_, home_y, width, height) = window_home(info);
+    let max_x = info.width.saturating_sub(width) as isize;
+    let low_y = 44.min(home_y) as isize;
+    let max_y = info.height.saturating_sub(TASKBAR_BUFFER_HEIGHT + height).max(home_y) as isize;
+    (x.clamp(0, max_x) as usize, y.clamp(low_y, max_y) as usize)
+}
+
 fn window_rect(info: &BootInfo) -> (usize, usize, usize, usize) {
     if WINDOW_MAXIMIZED.load(Ordering::Relaxed) {
         return (0, 44, info.width, info.height - TASKBAR_BUFFER_HEIGHT - 44);
     }
-    let width = (info.width * 3 / 5).min(780);
-    let height = (info.height * 3 / 5).min(480);
-    ((info.width - width) / 2, (info.height - height) / 2 - 12, width, height)
+    let (home_x, home_y, width, height) = window_home(info);
+    let (x, y) = clamp_window(info,
+        home_x as isize + WINDOW_OFFSET_X.load(Ordering::Relaxed),
+        home_y as isize + WINDOW_OFFSET_Y.load(Ordering::Relaxed));
+    (x, y, width, height)
+}
+
+/// Moves the (restored) window so its top-left corner is at (x, y).
+fn move_window_to(info: &BootInfo, x: isize, y: isize) {
+    let (home_x, home_y, _, _) = window_home(info);
+    let (x, y) = clamp_window(info, x, y);
+    WINDOW_OFFSET_X.store(x as isize - home_x as isize, Ordering::Relaxed);
+    WINDOW_OFFSET_Y.store(y as isize - home_y as isize, Ordering::Relaxed);
 }
 
 fn render_window(info: &BootInfo, active: usize, disk: Option<RootInfo>,
@@ -1809,24 +1927,7 @@ fn render_window(info: &BootInfo, active: usize, disk: Option<RootInfo>,
     if active == 0 {
         render_file_listing(info, disk, selection, directory);
     } else if active == 2 {
-        draw_text(info, x + 32, y + 88, "AOS SYSTEM", 2, [28, 52, 105]);
-        draw_text(info, x + 32, y + 132, "CPU: x86-64 long mode", 2, [49, 68, 105]);
-        draw_text(info, x + 32, y + 162, "Graphics: 32-bit RAM compositor + frosted glass", 2, [49, 68, 105]);
-        draw_text(info, x + 32, y + 192, "Resolution:", 2, [49, 68, 105]);
-        draw_resolution(info, x + 178, y + 192, info.width as u32, info.height as u32);
-        draw_text(info, x + 32, y + 222, "Storage: ATA PIO / FAT12", 2, [49, 68, 105]);
-        let profile = oobe::profile();
-        if profile.set {
-            draw_text(info, x + 32, y + 282, "Device:", 2, [49, 68, 105]);
-            draw_text(info, x + 140, y + 282, profile.device(), 2, [49, 68, 105]);
-            draw_text(info, x + 32, y + 312, "Region:", 2, [49, 68, 105]);
-            draw_text(info, x + 140, y + 312, oobe::REGIONS[profile.region], 2, [49, 68, 105]);
-            draw_text(info, x + 32, y + 342, "Account:", 2, [49, 68, 105]);
-            draw_text(info, x + 140, y + 342, profile.user(), 2, [49, 68, 105]);
-            let role_x = x + 140 + text_width(profile.user(), 2) + text_width(" ", 2);
-            draw_text(info, role_x, y + 342, profile.role_name(), 2, [89, 104, 132]);
-        }
-        draw_text(info, x + 32, y + 252, "Timer: PIT at about 100 Hz", 2, [49, 68, 105]);
+        render_system_health(info, disk);
     } else if active == 6 {
         draw_text(info, x + 32, y + 84, "POWER OPTIONS", 2, [28, 52, 105]);
         draw_text(info, x + 32, y + 114, "Choose an action below, or press Enter (Power Off), R (Restart), Esc (Cancel).", 1, [76, 96, 132]);
@@ -1993,7 +2094,11 @@ fn render_file_listing(info: &BootInfo, disk: Option<RootInfo>,
     let radius = if WINDOW_MAXIMIZED.load(Ordering::Relaxed) { 0 } else { 16 };
     rounded_rect(info, x + 2, y + 50, width - 4, height - 52, radius, [248, 250, 255], 255);
     fill_rect(info, x + 2, y + 50, width - 4, 24, [248, 250, 255]);
-    draw_file_list(info, x, y, width, height, disk, selection, directory);
+    let side = files_sidebar_width(width);
+    if side > 0 {
+        draw_files_sidebar(info, x, y, side, height, radius, disk, directory == 0);
+    }
+    draw_file_list(info, x + side, y, width - side, height, disk, selection, directory);
 }
 
 fn render_file_view(info: &BootInfo, file: FileEntry, data: &[u8]) {
@@ -2041,29 +2146,6 @@ fn render_file_view(info: &BootInfo, file: FileEntry, data: &[u8]) {
     }
 }
 
-fn render_notes(info: &BootInfo, text: &[u8], saved: bool) {
-    let (x, y, width, height) = window_rect(info);
-    fill_rect(info, x + 16, y + 64, width - 32, height - 120, [245, 248, 255]);
-    draw_text(info, x + 32, y + 72, "NOTES.TXT", 2, [28, 52, 105]);
-    let mut column_px = 0usize;
-    let mut row = 0usize;
-    for &byte in text {
-        if byte == b'\n' { column_px = 0; row += 1; continue; }
-        if row >= 20 { break; }
-        if column_px >= width - 80 { column_px = 0; row += 1; }
-        let letter = [byte];
-        if let Ok(value) = core::str::from_utf8(&letter) {
-            draw_text(info, x + 32 + column_px, y + 110 + row * 16,
-                      value, 1, [37, 56, 98]);
-        }
-        column_px += char_advance(byte, 1);
-    }
-    fill_rect(info, x + 16, y + height - 60, width - 32, 28, [245, 248, 255]);
-    draw_text(info, x + 32, y + height - 54,
-              if saved { "Saved to NOTES.TXT" } else { "Type to edit. Ctrl+S saves." },
-              1, [65, 87, 125]);
-}
-
 fn format_u32(mut n: u32, buf: &mut [u8; 16]) -> usize {
     if n == 0 {
         buf[0] = b'0';
@@ -2105,19 +2187,6 @@ fn draw_size_bytes(info: &BootInfo, x: usize, y: usize, size: u32) {
     };
     if let Ok(text) = core::str::from_utf8(&out[..len]) {
         draw_text(info, x, y, text, 1, [100, 119, 153]);
-    }
-}
-
-fn draw_resolution(info: &BootInfo, x: usize, y: usize, w: u32, h: u32) {
-    let mut out = [0u8; 32];
-    let mut tmp = [0u8; 16];
-    let nw = format_u32(w, &mut tmp);
-    out[..nw].copy_from_slice(&tmp[..nw]);
-    out[nw..nw + 3].copy_from_slice(b" x ");
-    let nh = format_u32(h, &mut tmp);
-    out[nw + 3..nw + 3 + nh].copy_from_slice(&tmp[..nh]);
-    if let Ok(text) = core::str::from_utf8(&out[..nw + 3 + nh]) {
-        draw_text(info, x, y, text, 2, [49, 68, 105]);
     }
 }
 
@@ -2541,11 +2610,7 @@ fn render_taskbar(info: &BootInfo, selected: usize) {
         rounded_rect(info, 3, y + 4, 50, 48, 12, [255, 255, 255], 205);
     }
     draw_start_emblem(info, 8, y + 8);
-    rounded_rect(info, 62, y + 9, TASKBAR_APPS_X - 72, 38, 19, [255, 255, 255], 205);
-    circle(info, 76, y + 25, 7, [87, 105, 130], 255);
-    circle(info, 76, y + 25, 5, [247, 250, 255], 255);
-    for step in 0..6 { fill_rect(info, 81 + step, y + 30 + step, 2, 2, [87, 105, 130]); }
-    draw_text(info, 98, y + 18, "Find apps", 1, [73, 91, 119]);
+    fill_rect(info, TASKBAR_APPS_X - 10, y + 14, 1, 28, [196, 208, 230]);
     TASKBAR_FOCUS.store((selected * TASKBAR_TILE) as u64, Ordering::Relaxed);
     for (slot, &app_id) in TASKBAR_APPS.iter().enumerate() {
         let left = TASKBAR_APPS_X + slot * TASKBAR_TILE;
@@ -2579,13 +2644,18 @@ fn render_taskbar(info: &BootInfo, selected: usize) {
     mark_dirty(0, y, info.width, TASKBAR_BUFFER_HEIGHT);
 }
 
-const START_APPS: [usize; 8] = [0, 1, 7, 3, 5, 2, 8, 9];
+const START_APPS: [usize; 7] = [0, 7, 3, 5, 2, 8, 9];
 
 /// Install AOS is only offered while running live from the boot media.
 fn start_app_visible(app: usize) -> bool {
     app != 9 || USE_RAM_DISK.load(Ordering::Relaxed)
 }
-const START_PINS: [usize; 6] = [7, 1, 0, 2, 3, 5];
+const START_PINS: [usize; 6] = [7, 2, 0, 5, 3, 8];
+
+/// A name short enough for a pinned tile.
+fn pin_label(app: usize) -> &'static str {
+    if app == 2 { "Health" } else { LABELS[app] }
+}
 
 fn start_matches(app: usize, query: &[u8]) -> bool {
     let matches = |name: &str| name.as_bytes().windows(query.len()).any(|part|
@@ -2636,10 +2706,15 @@ fn render_start_menu(info: &BootInfo, query: &[u8], selection: usize) {
     draw_start_emblem(info, x + 22, y + 8);
     draw_text(info, x + 76, y + 16, "AOS Start", 2, [46, 64, 100]);
     rounded_rect(info, x + 20, y + 62, width - 40, 36, 18, [255, 255, 255], 235);
+    let text = core::str::from_utf8(query).unwrap_or("");
     if query.is_empty() {
-        draw_text(info, x + 32, y + 70, "Search applications", 1, [79, 98, 126]);
-    } else if let Ok(text) = core::str::from_utf8(query) {
-        draw_text(info, x + 32, y + 70, text, 1, [29, 48, 78]);
+        draw_text(info, x + 37, y + 70, "Search applications", 1, [79, 98, 126]);
+    } else {
+        draw_text(info, x + 34, y + 70, text, 1, [29, 48, 78]);
+    }
+    if START_CARET.load(Ordering::Relaxed) {
+        let caret_x = if query.is_empty() { x + 33 } else { x + 35 + text_width(text, 1) };
+        fill_rect(info, caret_x, y + 70, 2, 18, [36, 86, 178]);
     }
     let count = start_app_count(query);
     for row in 0..count {
@@ -2658,8 +2733,8 @@ fn render_start_menu(info: &BootInfo, query: &[u8], selection: usize) {
         rounded_rect(info, left, top, 88, 96, 16, [255, 255, 255], 165);
         rounded_rect(info, left + 20, top + 8, 48, 48, 13, APP_COLOURS[app], 255);
         draw_app_symbol(info, app, left + 20, top + 8, APP_COLOURS[app]);
-        let text_x = left + (88 - text_width(LABELS[app], 1)) / 2;
-        draw_text(info, text_x, top + 66, LABELS[app], 1, [46, 64, 100]);
+        let text_x = left + 88usize.saturating_sub(text_width(pin_label(app), 1)) / 2;
+        draw_text(info, text_x, top + 66, pin_label(app), 1, [46, 64, 100]);
     }
     blend_hline(info, x + 20, y + height - 58, width - 40, [190, 206, 235], 180);
     let profile = oobe::profile();
@@ -2718,21 +2793,18 @@ fn draw_app_symbol(info: &BootInfo, app: usize, x: usize, y: usize,
             rounded_rect(info, x + 8, y + 18, 32, 22, 5, WHITE, 255);
             fill_rect(info, x + 11, y + 22, 26, 2, [195, 222, 255]);
         }
-        1 => { // Notes: ruled pad
-            rounded_rect(info, x + 11, y + 8, 26, 32, 4, WHITE, 255);
-            for line in 0..3 {
-                rounded_rect(info, x + 16, y + 20 + line * 6, 17, 2, 1,
-                             [190, 142, 65], 220);
+        2 => { // System Health: a pulse line across a card
+            rounded_rect(info, x + 8, y + 10, 32, 28, 6, WHITE, 255);
+            const PULSE: [(usize, usize); 7] =
+                [(11, 25), (18, 25), (21, 17), (26, 33), (30, 21), (33, 25), (37, 25)];
+            for pair in PULSE.windows(2) {
+                let ((x0, y0), (x1, y1)) = (pair[0], pair[1]);
+                for step in 0..=12 {
+                    let px = x0 * (12 - step) / 12 + x1 * step / 12;
+                    let py = y0 * (12 - step) / 12 + y1 * step / 12;
+                    fill_rect(info, x + px - 1, y + py - 1, 3, 3, background);
+                }
             }
-            for dot in 0..3 {
-                circle(info, x + 17 + dot * 7, y + 13, 1, [200, 147, 59], 255);
-            }
-        }
-        2 => { // System: gear
-            fill_rect(info, x + 22, y + 7, 4, 34, WHITE);
-            fill_rect(info, x + 7, y + 22, 34, 4, WHITE);
-            circle(info, x + 24, y + 24, 12, WHITE, 255);
-            circle(info, x + 24, y + 24, 6, background, 255);
         }
         3 => { // Terminal: prompt in a screen
             rounded_rect(info, x + 7, y + 10, 34, 28, 5, [14, 26, 50], 255);
@@ -2806,5 +2878,326 @@ fn render_window_controls(info: &BootInfo, x: usize, y: usize) {
     for step in 0..12 {
         fill_rect(info, centre - 6 + step, y + 18 + step, 1, 1, colour);
         fill_rect(info, centre + 5 - step, y + 18 + step, 1, 1, colour);
+    }
+}
+
+fn rdtsc() -> u64 {
+    unsafe { core::arch::x86_64::_rdtsc() }
+}
+
+/// Totals the firmware memory map: memory AOS can use, and what the boot
+/// loader already holds for the kernel, its data and the RAM disk.
+fn record_memory(info: &BootInfo) {
+    let (mut usable, mut loader) = (0u64, 0u64);
+    if info.descriptor_size == 0 { return; }
+    for index in 0..info.memory_map_size / info.descriptor_size {
+        let base = unsafe { info.memory_map.add(index * info.descriptor_size) };
+        let kind = unsafe { read_unaligned(base as *const u32) };
+        let pages = unsafe { read_unaligned(base.add(24) as *const u64) };
+        if matches!(kind, 1 | 2 | 3 | 4 | 7) { usable += pages; }
+        if matches!(kind, 1 | 2) { loader += pages; }
+    }
+    MEMORY_USABLE_PAGES.store(usable, Ordering::Relaxed);
+    MEMORY_LOADER_PAGES.store(loader, Ordering::Relaxed);
+}
+
+fn note_pointer(ready: bool, absolute: bool) {
+    let kind = if !ready { 0 } else if !absolute { 1 }
+               else if usbtablet::active() { 2 } else { 3 };
+    POINTER_KIND.store(kind, Ordering::Relaxed);
+}
+
+/// The disk's size in bytes (0 when AOS runs live without one), asked of the
+/// drive once.
+fn disk_size_bytes() -> u64 {
+    if !DISK_CHECKED.swap(true, Ordering::Relaxed) {
+        let sectors = if ahci::active() || !USE_RAM_DISK.load(Ordering::Relaxed) {
+            ata_identify_sectors()
+        } else { None };
+        DISK_BYTES.store(sectors.unwrap_or(0) as u64 * 512, Ordering::Relaxed);
+    }
+    DISK_BYTES.load(Ordering::Relaxed)
+}
+
+/// A small fixed-size text builder for labels.
+struct TextBuf {
+    bytes: [u8; 96],
+    len: usize,
+}
+
+impl TextBuf {
+    fn new() -> Self { Self { bytes: [0; 96], len: 0 } }
+
+    fn push(&mut self, text: &[u8]) -> &mut Self {
+        for &byte in text {
+            if self.len < self.bytes.len() { self.bytes[self.len] = byte; self.len += 1; }
+        }
+        self
+    }
+
+    fn num(&mut self, value: u64) -> &mut Self {
+        let mut digits = [0u8; 20];
+        let mut count = 0;
+        let mut value = value;
+        loop {
+            digits[count] = b'0' + (value % 10) as u8;
+            count += 1;
+            value /= 10;
+            if value == 0 { break; }
+        }
+        for index in (0..count).rev() { self.push(&[digits[index]]); }
+        self
+    }
+
+    fn two(&mut self, value: u64) -> &mut Self {
+        if value < 10 { self.push(b"0"); }
+        self.num(value)
+    }
+
+    /// A byte count as B, KB, MB or GB with one decimal.
+    fn size(&mut self, bytes: u64) -> &mut Self {
+        if bytes < 1024 { return self.num(bytes).push(b" B"); }
+        let (unit, name): (u64, &[u8]) = if bytes < 1 << 20 { (1 << 10, b" KB") }
+            else if bytes < 1 << 30 { (1 << 20, b" MB") } else { (1 << 30, b" GB") };
+        let tenths = bytes * 10 / unit;
+        self.num(tenths / 10).push(b".").num(tenths % 10).push(name)
+    }
+
+    fn as_str(&self) -> &str { core::str::from_utf8(&self.bytes[..self.len]).unwrap_or("") }
+}
+
+/// Draws text cut down with "..." to fit max_width.
+fn draw_text_fit(info: &BootInfo, x: usize, y: usize, text: &str, scale: usize,
+                 colour: [u8; 3], max_width: usize) {
+    if text_width(text, scale) <= max_width {
+        draw_text(info, x, y, text, scale, colour);
+        return;
+    }
+    let room = max_width.saturating_sub(text_width("...", scale));
+    let mut end = 0;
+    while end < text.len() && text_width(&text[..end + 1], scale) <= room { end += 1; }
+    draw_text(info, x, y, &text[..end], scale, colour);
+    draw_text(info, x + text_width(&text[..end], scale), y, "...", scale, colour);
+}
+
+fn draw_meter(info: &BootInfo, x: usize, y: usize, width: usize, permille: u64, colour: [u8; 3]) {
+    rounded_rect(info, x, y, width, 8, 4, [226, 232, 243], 255);
+    let filled = (width as u64 * permille.min(1000) / 1000) as usize;
+    if filled > 0 { rounded_rect(info, x, y, filled.max(8), 8, 4, colour, 255); }
+}
+
+/// The processor's name from CPUID (leaves 0x80000002-4), trimmed.
+fn cpu_brand(out: &mut TextBuf) {
+    use core::arch::x86_64::__cpuid;
+    if __cpuid(0x8000_0000).eax < 0x8000_0004 {
+        out.push(b"x86-64 processor");
+        return;
+    }
+    let mut raw = [0u8; 48];
+    for (index, leaf) in (0x8000_0002u32..=0x8000_0004).enumerate() {
+        let r = __cpuid(leaf);
+        for (part, register) in [r.eax, r.ebx, r.ecx, r.edx].into_iter().enumerate() {
+            raw[index * 16 + part * 4..][..4].copy_from_slice(&register.to_le_bytes());
+        }
+    }
+    let end = raw.iter().position(|&b| b == 0).unwrap_or(48);
+    let mut last = b' ';
+    for &byte in raw[..end].iter() {
+        let byte = if (0x20..0x7f).contains(&byte) { byte } else { b' ' };
+        if byte == b' ' && last == b' ' { continue; }
+        out.push(&[byte]);
+        last = byte;
+    }
+    while out.len > 0 && out.bytes[out.len - 1] == b' ' { out.len -= 1; }
+}
+
+const HEALTH_GOOD: [u8; 3] = [38, 166, 98];
+const HEALTH_WARN: [u8; 3] = [226, 140, 34];
+const HEALTH_BAR: [u8; 3] = [64, 138, 240];
+const HEALTH_TEXT: [u8; 3] = [33, 50, 86];
+const HEALTH_MUTED: [u8; 3] = [100, 118, 150];
+
+fn health_card(info: &BootInfo, x: usize, y: usize, width: usize, height: usize, title: &str) {
+    rounded_rect(info, x, y, width, height, 14, [255, 255, 255], 255);
+    draw_text(info, x + 16, y + 12, title, 1, HEALTH_MUTED);
+}
+
+/// AOS System Health: processor load, memory, storage and device checks,
+/// refreshed every second while it is open.
+fn render_system_health(info: &BootInfo, disk: Option<RootInfo>) {
+    let (x, y, width, height) = window_rect(info);
+    let radius = if WINDOW_MAXIMIZED.load(Ordering::Relaxed) { 0 } else { 16 };
+    rounded_rect(info, x + 2, y + 50, width - 4, height - 52, radius, [244, 247, 253], 255);
+    fill_rect(info, x + 2, y + 50, width - 4, 24, [244, 247, 253]);
+
+    let load = CPU_LOAD.load(Ordering::Relaxed).min(100);
+    let usable = MEMORY_USABLE_PAGES.load(Ordering::Relaxed) * 4096;
+    let used = ((MEMORY_LOADER_PAGES.load(Ordering::Relaxed)
+        + FRAMES_USED.load(Ordering::Relaxed)) * 4096).min(usable);
+    let space = disk.and_then(volume_space).filter(|&(total, _)| total > 0);
+    let disk_bytes = disk_size_bytes();
+    let live = USE_RAM_DISK.load(Ordering::Relaxed);
+    let pointer = POINTER_KIND.load(Ordering::Relaxed).min(3);
+    let clock = drivers::installed(drivers::CLOCK);
+
+    let mut free_text = TextBuf::new();
+    let free_ok = match space {
+        Some((total, free)) => { free_text.num(free * 100 / total).push(b"% free"); free * 10 >= total }
+        None => { free_text.push(b"Unknown"); false }
+    };
+    let mut memory_text = TextBuf::new();
+    let memory_ok = usable > 0 && used * 10 < usable * 9;
+    if usable > 0 { memory_text.num(used * 100 / usable).push(b"% in use"); }
+    else { memory_text.push(b"Unknown"); }
+    let checks: [(&str, bool, &str); 6] = [
+        ("Disk", disk_bytes > 0 || live,
+         if disk_bytes > 0 { "Responding" } else if live { "Live session" } else { "Not responding" }),
+        ("AOS volume", disk.is_some(), if disk.is_some() { "Mounted" } else { "Not found" }),
+        ("Free space", free_ok, free_text.as_str()),
+        ("Memory", memory_ok, memory_text.as_str()),
+        ("Clock", clock, if clock { "Running" } else { "Not installed" }),
+        ("Pointer", pointer != 0,
+         ["Not installed", "PS/2 mouse", "USB tablet", "VMware pointer"][pointer]),
+    ];
+
+    // Overall status and uptime.
+    let problems = checks.iter().filter(|check| !check.1).count() as u64;
+    circle(info, x + 36, y + 83, 9, if problems == 0 { HEALTH_GOOD } else { HEALTH_WARN }, 255);
+    let mut title = TextBuf::new();
+    if problems == 0 { title.push(b"Everything looks good"); }
+    else {
+        title.num(problems).push(if problems == 1 { b" item needs attention" }
+                                 else { b" items need attention" });
+    }
+    draw_text(info, x + 54, y + 67, title.as_str(), 2, [28, 44, 80]);
+    let seconds = TICKS.load(Ordering::Relaxed) / 100;
+    let mut uptime = TextBuf::new();
+    uptime.push(b"Up ").num(seconds / 3600).push(b":").two(seconds / 60 % 60)
+          .push(b":").two(seconds % 60);
+    draw_text(info, x + width - 28 - text_width(uptime.as_str(), 1), y + 76,
+              uptime.as_str(), 1, HEALTH_MUTED);
+
+    // Processor, memory and storage cards.
+    let gap = 16;
+    let inner_x = x + 24;
+    let inner_w = width.saturating_sub(48);
+    let card_w = inner_w.saturating_sub(2 * gap) / 3;
+    let card_y = y + 110;
+    // Two rows of cards share the window's height.
+    let card_h = ((y + height).saturating_sub(card_y + 24 + gap) / 2).max(122);
+    let text_w = card_w.saturating_sub(32);
+    let mut brand = TextBuf::new();
+    cpu_brand(&mut brand);
+    let mut busy = TextBuf::new();
+    busy.num(load).push(b"% busy");
+    let mut memory_used = TextBuf::new();
+    memory_used.size(used);
+    let mut memory_of = TextBuf::new();
+    memory_of.push(b"in use of ").size(usable);
+    let mut storage_free = TextBuf::new();
+    let mut storage_of = TextBuf::new();
+    let volume = if live { "AOS Live (RAM)" } else { "AOS (C:)" };
+    let storage_used = match space {
+        Some((total, free)) => {
+            storage_free.size(free).push(b" free");
+            storage_of.push(b"of ").size(total).push(b" on ").push(volume.as_bytes());
+            (total - free) * 1000 / total
+        }
+        None => { storage_free.push(b"No volume"); storage_of.push(volume.as_bytes()); 0 }
+    };
+    let cards: [(&str, &str, &str, u64, bool); 3] = [
+        ("Processor", busy.as_str(), brand.as_str(), load * 10, load < 85),
+        ("Memory", memory_used.as_str(), memory_of.as_str(),
+         if usable > 0 { used * 1000 / usable } else { 0 }, memory_ok),
+        ("Storage", storage_free.as_str(), storage_of.as_str(), storage_used, free_ok || space.is_none()),
+    ];
+    for (index, (name, value, detail, permille, ok)) in cards.into_iter().enumerate() {
+        let cx = inner_x + index * (card_w + gap);
+        health_card(info, cx, card_y, card_w, card_h, name);
+        draw_text_fit(info, cx + 16, card_y + 32, value, 2, HEALTH_TEXT, text_w);
+        draw_text_fit(info, cx + 16, card_y + 68, detail, 1, HEALTH_MUTED, text_w);
+        draw_meter(info, cx + 16, card_y + card_h - 28, text_w, permille,
+                   if ok { HEALTH_BAR } else { HEALTH_WARN });
+    }
+
+    // Health checks, and this device.
+    let row_y = card_y + card_h + gap;
+    let row_h = card_h;
+    let spacing = (row_h.saturating_sub(48) / 3).max(26);
+    let checks_w = inner_w.saturating_sub(card_w + gap);
+    health_card(info, inner_x, row_y, checks_w, row_h, "Health checks");
+    let column_w = checks_w.saturating_sub(32) / 2;
+    for (index, (name, ok, status)) in checks.iter().enumerate() {
+        let cx = inner_x + 16 + index / 3 * column_w;
+        let cy = row_y + 38 + index % 3 * spacing;
+        circle(info, cx + 5, cy + 8, 5, if *ok { HEALTH_GOOD } else { HEALTH_WARN }, 255);
+        draw_text(info, cx + 18, cy, name, 1, HEALTH_TEXT);
+        draw_text_fit(info, cx + 112, cy, status, 1, HEALTH_MUTED, column_w.saturating_sub(120));
+    }
+    let device_x = inner_x + checks_w + gap;
+    health_card(info, device_x, row_y, card_w, row_h, "This device");
+    let profile = oobe::profile();
+    let mut disk_line = TextBuf::new();
+    let mut model = [0u8; 40];
+    let model_len = disk_model(&mut model);
+    if disk_bytes > 0 {
+        disk_line.size(disk_bytes).push(if ahci::active() { b" SATA disk" } else { b" IDE disk" });
+    } else { disk_line.push(b"No disk in use"); }
+    let mut screen = TextBuf::new();
+    screen.push(b"Display ").num(info.width as u64).push(b" x ").num(info.height as u64);
+    let lines = [
+        if profile.set { profile.device() } else { "This PC" },
+        core::str::from_utf8(&model[..model_len]).unwrap_or(""),
+        disk_line.as_str(),
+        screen.as_str(),
+    ];
+    let line_gap = (row_h.saturating_sub(48) / 4).max(20);
+    for (index, line) in lines.iter().filter(|line| !line.is_empty()).enumerate() {
+        draw_text_fit(info, device_x + 16, row_y + 36 + index * line_gap, line, 1,
+                      if index == 0 { HEALTH_TEXT } else { HEALTH_MUTED }, text_w);
+    }
+    mark_dirty(x, y, width, height);
+}
+
+/// Files' navigation pane is shown when the window is wide enough.
+fn files_sidebar_width(width: usize) -> usize {
+    if width >= 620 { 196 } else { 0 }
+}
+
+/// Files' navigation pane: Home, and This PC with the AOS drive's space.
+fn draw_files_sidebar(info: &BootInfo, x: usize, y: usize, side: usize, height: usize,
+                      radius: usize, disk: Option<RootInfo>, at_home: bool) {
+    const TINT: [u8; 3] = [238, 243, 251];
+    rounded_rect(info, x + 2, y + 50, side, height - 52, radius, TINT, 255);
+    fill_rect(info, x + 2, y + 50, side, 24, TINT);
+    fill_rect(info, x + side - 14, y + 50, 16, height - 52, TINT);
+    fill_rect(info, x + 2 + side, y + 50, 1, height - 52, [220, 228, 242]);
+    rounded_rect(info, x + 12, y + 62, side - 20, 30, 10,
+                 if at_home { [216, 230, 252] } else { TINT }, 255);
+    rounded_rect(info, x + 24, y + 70, 9, 5, 2, [78, 152, 245], 255);
+    rounded_rect(info, x + 24, y + 73, 18, 12, 3, [64, 140, 240], 255);
+    draw_text(info, x + 52, y + 69, "Home", 1, HEALTH_TEXT);
+    draw_text(info, x + 22, y + 110, "This PC", 1, HEALTH_MUTED);
+    // The drive: a disk body with a light.
+    rounded_rect(info, x + 22, y + 136, 26, 16, 4, [112, 128, 160], 255);
+    fill_rect(info, x + 26, y + 145, 18, 2, [196, 210, 234]);
+    circle(info, x + 43, y + 140, 2, [96, 220, 140], 255);
+    let live = USE_RAM_DISK.load(Ordering::Relaxed);
+    draw_text(info, x + 56, y + 135, if live { "AOS Live (RAM)" } else { "AOS (C:)" },
+              1, HEALTH_TEXT);
+    let bar_w = side.saturating_sub(40);
+    match disk.and_then(volume_space).filter(|&(total, _)| total > 0) {
+        Some((total, free)) => {
+            let used = (total - free) * 1000 / total;
+            draw_meter(info, x + 22, y + 162, bar_w, used,
+                       if free * 10 < total { [224, 72, 92] } else { HEALTH_BAR });
+            let mut first = TextBuf::new();
+            first.size(free).push(b" free");
+            let mut second = TextBuf::new();
+            second.push(b"of ").size(total);
+            draw_text(info, x + 22, y + 176, first.as_str(), 1, HEALTH_MUTED);
+            draw_text(info, x + 22, y + 194, second.as_str(), 1, HEALTH_MUTED);
+        }
+        None => draw_text(info, x + 22, y + 166, "Not available", 1, HEALTH_MUTED),
     }
 }

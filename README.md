@@ -4,7 +4,7 @@ AOS is an experimental 64-bit x86-64 operating system that boots through UEFI.
 It has a freestanding Rust kernel and a full-colour desktop with AOS's own
 purple/blue wallpaper, rounded light windows, an application taskbar and a
 searchable Start menu. It supports keyboard and mouse input, a FAT12
-filesystem, Files, Notes, the Write document app, Terminal, Programs, AOS
+filesystem, Files, the Write document app, Terminal, Programs, System Health, AOS
 Update and the AOS Setup installer. Installed AOS signs in on a Welcome screen
 with the account the OOBE created, which is the device's administrator. Native `.AIS` applications use a versioned x86-64 format and run in
 ring 3.

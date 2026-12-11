@@ -7,7 +7,7 @@ current system as DOS or claim that it runs old 8086 `.AIS` binaries.
 The source lives in `aos/`. The UEFI loader embeds a native FAT12 seed, exits
 boot services and starts the freestanding Rust kernel. The kernel draws its
 desktop to the UEFI graphics framebuffer, handles timer, keyboard and mouse
-input, and offers Files, Notes, Write, Terminal, Programs, Update and
+input, and offers Files, Write, Terminal, Programs, System Health, Update and
 (in the live ISO) the full-screen AOS Setup installer, followed on the first
 boot of an installed disk by a full-screen OOBE that installs the drivers
 beyond the basic set and asks for region, device name and user; later boots
