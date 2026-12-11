@@ -90,7 +90,7 @@ def main():
         assert boot_logo_seen, "boot screen did not show the neon rainbow AOS logo and spinner"
         assert b"AOS using writable RAM disk from boot media" in serial.read_bytes(), \
             "ISO boot did not select RAM-backed data"
-        assert b"AOS FAT12 volume found in RAM" in serial.read_bytes(), \
+        assert b"AOS data volume found in RAM" in serial.read_bytes(), \
             "ISO boot did not mount its data image"
         deadline = time.time() + 3
         while b"QEMU absolute mouse enabled" not in serial.read_bytes() and time.time() < deadline:
