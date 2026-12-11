@@ -137,7 +137,8 @@ as in the tests.
 
 ## Booting on a PC
 
-AOS has been tested only in QEMU. To try it on a real UEFI PC, copy
+AOS's automated tests run in QEMU; it has also been installed and booted on
+a ThinkPad E555 (AMD, SATA SSD over AHCI). To try it on a real UEFI PC, copy
 `aos/out/esp/EFI/BOOT/BOOTX64.EFI` to `\EFI\BOOT\BOOTX64.EFI` on a FAT32 USB
 stick (the loader carries the kernel and the live data volume), turn Secure
 Boot off, and pick the stick's UEFI entry in the firmware boot menu. It runs

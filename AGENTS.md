@@ -16,8 +16,11 @@ rainbow boot logo with a spinner and boots a newer `KERNEL.ELF` installed by
 AOS Update from the data volume; updates come from `updates/` in this
 repository through the host bridge in `aos/bridge.py`. Versioned
 x86-64 `.AIS` applications run in ring 3; see `docs/AIS-PROGRAMMING.md` for the
-actual format and small syscall interface. The system has been tested in QEMU
-with EDK2, not on real hardware.
+actual format and small syscall interface. The automated tests run in QEMU
+with EDK2. On 2026-12-11 the owner booted the live USB on a Lenovo ThinkPad
+E555 (AMD, UEFI BIOS HTET55WW 1.27), installed AOS with Setup onto its SATA
+SSD over AHCI and booted the installed system from that SSD; that is the
+only real hardware AOS has run on so far.
 
 ## Required build workflow
 
