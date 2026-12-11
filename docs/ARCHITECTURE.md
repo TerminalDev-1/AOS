@@ -13,7 +13,9 @@ point, interrupts, input, compositor and shell; `gfx.rs` draws text and
 shapes; `storage.rs` contains ATA PIO and FAT12; `io.rs` wraps port I/O,
 the PS/2 controller and the serial port; `user.rs` runs ring-3 AIS64 code;
 `setup.rs` is the AOS Setup installer, `oobe.rs` the first-boot OOBE and
-user profile, `drivers.rs` the registry of drivers installed on first setup,
+user profile, `drivers.rs` the registry of drivers installed on first setup, `signin.rs`
+the Welcome sign-in screen, `write.rs` the Write document app, `esp.rs` the
+boot loader update on the EFI partition,
 and `update.rs` is AOS Update.
 
 Before anything else the loader reads the optional `fw_cfg` file
@@ -39,8 +41,7 @@ dependency on the removed 16-bit edition.
 Programs uses a versioned `AIS64` header inside `.AIS` files and maps native
 x86-64 code and stack pages under a separate user page-table root. The first
 ABI supports exit and text output through `INT 80h`; apps are single-tasked,
-with a fault handler and time limit. The host-side Store sends a small native
-catalogue over COM2.
+with a fault handler and time limit.
 
 The AOS shell has a full-width light taskbar, rounded Start menu, app-name search,
 pinned launchers and window controls. It keeps the smooth purple/blue wallpaper
@@ -51,7 +52,7 @@ launch the existing built-in applications. The UEFI loader displays a large
 red AOS splash before it loads the kernel ELF. The core remains written in
 Rust with assembly for low-level CPU operations.
 
-The desktop, editors, file driver and Store UI currently execute in kernel
+The desktop, editors and file driver currently execute in kernel
 space. There is no hardware graphics acceleration, separate compositor,
 network stack, concurrent process scheduler or in-system package repository.
 The implementation has been exercised in QEMU/EDK2 only.

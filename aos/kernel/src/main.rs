@@ -8,12 +8,15 @@ use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering}
 
 mod gfx;
 mod drivers;
+mod esp;
 mod io;
 mod oobe;
 mod setup;
+mod signin;
 mod storage;
 mod update;
 mod user;
+mod write;
 
 use gfx::*;
 use io::*;
@@ -57,7 +60,7 @@ const START_BACKING_SIDE: usize = 640;
 static START_BACKING_VALID: AtomicBool = AtomicBool::new(false);
 const WINDOW_BUTTON_WIDTH: usize = 46;
 // Decluttered taskbar: core desktop apps only (System & Power live in Start).
-const TASKBAR_APPS: [usize; 6] = [0, 1, 7, 3, 4, 5];
+const TASKBAR_APPS: [usize; 5] = [0, 1, 7, 3, 5];
 
 fn taskbar_slot_of(app: usize) -> Option<usize> {
     TASKBAR_APPS.iter().position(|&id| id == app)
@@ -564,7 +567,13 @@ pub extern "sysv64" fn kernel_main(info_ptr: *const BootInfo) -> ! {
 
     // QEMU/EDK2 keeps the linear framebuffer mapping live after the handoff.
     // A page-table manager must map it explicitly before replacing that map.
-    render_desktop(info, disk);
+    // Booted from the live media to install: Setup only, no desktop.
+    let installer_boot = take_installer_boot() && USE_RAM_DISK.load(Ordering::Relaxed);
+    if installer_boot {
+        paint_wallpaper(info);
+    } else {
+        render_desktop(info, disk);
+    }
     compositor_present(info, None);
     serial_write(b"Framebuffer painted by kernel\r\n");
     // Installable drivers start only once first setup has installed them.
@@ -573,7 +582,7 @@ pub extern "sysv64" fn kernel_main(info_ptr: *const BootInfo) -> ! {
     let mut absolute_mouse = mouse_ready && drivers::installed(drivers::ABSOLUTE_POINTER)
         && vmmouse_enable();
     if absolute_mouse { serial_write(b"QEMU absolute mouse enabled\r\n"); }
-    if drivers::installed(drivers::BRIDGE) { store_serial_init(); }
+    if drivers::installed(drivers::BRIDGE) { bridge_serial_init(); }
     let mut mouse = Mouse::new(info);
     if mouse_ready { mouse.draw(info); }
     let mut selected = 0usize;
@@ -604,21 +613,43 @@ pub extern "sysv64" fn kernel_main(info_ptr: *const BootInfo) -> ! {
         terminal_append(&mut terminal_output, &mut terminal_output_length, part);
     }
     let mut program_output = [0u8; 256];
-    let mut store_catalogue = [0u8; 42 * 16];
-    let mut store_count = 0usize;
-    let mut store_selection = 0usize;
-    let mut store_status = 0u8;
     let mut ctrl = false;
     let mut shift = false;
     let mut notes_dirty = false;
     let mut write_dirty = false;
+    let mut write_modified = false;
     const UPDATE_PAGES: usize = 256;
     let update_buffer = frames.allocate_contiguous(UPDATE_PAGES).unwrap_or(0) as usize;
     let mut aos_update = update::Update::new(update_buffer, UPDATE_PAGES * 4096);
     let mut aos_setup = setup::Setup::new();
     let mut setup_open = false;
+    if installer_boot {
+        setup_open = true;
+        serial_write(b"AOS Setup boot: installer only\r\n");
+        setup::render(info, &aos_setup);
+        compositor_present(info, None);
+    }
     let mut aos_oobe = oobe::Oobe::new();
     let mut oobe_open = oobe::pending();
+    // After an update the boot loader may still be the older one: finish
+    // the update by installing the release's loader ("Working on updates").
+    if info.kernel_source == 1 && !oobe_open && !USE_RAM_DISK.load(Ordering::Relaxed)
+        && drivers::installed(drivers::BRIDGE) {
+        aos_update.finish_loader(info, &mut |percent| {
+            oobe::working_on_updates(info, percent);
+            compositor_present(info, None);
+        });
+    }
+    // Installed AOS with an account: sign in first.
+    let mut aos_signin = signin::SignIn::new();
+    let mut signin_open = !oobe_open && !installer_boot && oobe::profile().set
+        && !USE_RAM_DISK.load(Ordering::Relaxed);
+    let mut show_update_after_signin = false;
+    if signin_open {
+        serial_write(b"AOS sign-in screen\r\n");
+        signin::render(info, &aos_signin);
+        compositor_present(info, None);
+    }
     if oobe_open {
         serial_write(b"AOS OOBE started\r\n");
         CURSOR_HIDDEN.store(true, Ordering::Relaxed);
@@ -641,10 +672,8 @@ pub extern "sysv64" fn kernel_main(info_ptr: *const BootInfo) -> ! {
                         &file_buffer[..(file.size as usize).min(file_buffer.len())]);
                 },
                 1 => render_notes(info, &note_buffer[..note_length], false),
-                7 => render_write(info, &write_buffer[..write_length], write_cursor, false),
+                7 => write::render(info, &write_buffer[..write_length], write_cursor, write_modified),
                 5 => render_program_list(info, disk, program_selection),
-                4 => render_store(info, &store_catalogue, store_count,
-                                  store_selection, store_status),
                 3 => render_terminal(info, &terminal_output[..terminal_output_length],
                                      &terminal_line[..terminal_length]),
                 8 => update::render(info, &aos_update, info.kernel_source),
@@ -655,6 +684,11 @@ pub extern "sysv64" fn kernel_main(info_ptr: *const BootInfo) -> ! {
     }
     macro_rules! close_setup {
         () => {{
+            if installer_boot {
+                // Cancelling the installer boot goes back to the live desktop.
+                serial_write(b"AOS Setup cancelled\r\n");
+                system_restart();
+            }
             setup_open = false;
             serial_write(b"AOS Setup closed\r\n");
             redraw_shell!();
@@ -706,7 +740,7 @@ pub extern "sysv64" fn kernel_main(info_ptr: *const BootInfo) -> ! {
                         }
                         drivers::BRIDGE => {
                             let present = drivers::bridge_present();
-                            if present { store_serial_init(); }
+                            if present { bridge_serial_init(); }
                             present
                         }
                         _ => drivers::clock_present(),
@@ -735,6 +769,35 @@ pub extern "sysv64" fn kernel_main(info_ptr: *const BootInfo) -> ! {
                 }
                 oobe::Action::None => {}
             }
+        }};
+    }
+    macro_rules! write_command {
+        ($command:expr) => {{
+            match $command {
+                write::SAVE => {
+                    let saved = disk.is_some_and(|root| save_text(root, b"DOCUMENTTXT",
+                        &write_buffer[..write_length]));
+                    if saved {
+                        disk = read_root_info();
+                        write_modified = false;
+                        serial_write(b"AOS Write saved DOCUMENT.TXT\r\n");
+                    } else {
+                        serial_write(b"AOS Write save failed\r\n");
+                    }
+                }
+                write::NEW => {
+                    write_length = 0;
+                    write_cursor = 0;
+                    write_modified = false;
+                }
+                _ => {
+                    write_length = disk.and_then(|root| find_file(root, b"DOCUMENTTXT")
+                        .map(|file| read_file(root, file, &mut write_buffer))).unwrap_or(0);
+                    write_cursor = write_length;
+                    write_modified = false;
+                }
+            }
+            write::render(info, &write_buffer[..write_length], write_cursor, write_modified);
         }};
     }
     macro_rules! update_test {
@@ -784,12 +847,7 @@ pub extern "sysv64" fn kernel_main(info_ptr: *const BootInfo) -> ! {
     }
     macro_rules! activate_application {
         ($app:expr) => {{ if $app == 9 {
-            START_OPEN.store(false, Ordering::Relaxed);
-            START_POWER_OPEN.store(false, Ordering::Relaxed);
-            aos_setup = setup::Setup::new();
-            setup_open = true;
-            setup::render(info, &aos_setup);
-            serial_write(b"AOS Setup opened\r\n");
+            restart_into_setup();
         } else {
             selected = $app;
             active = selected;
@@ -804,9 +862,33 @@ pub extern "sysv64" fn kernel_main(info_ptr: *const BootInfo) -> ! {
         // The loader booted a test update: pull it out and show the result.
         aos_update.finish_test(disk);
         disk = read_root_info();
-        mouse.erase(info);
-        activate_application!(8);
-        mouse.draw(info);
+        if signin_open {
+            show_update_after_signin = true;
+        } else {
+            mouse.erase(info);
+            activate_application!(8);
+            mouse.draw(info);
+        }
+    }
+    macro_rules! signin_action {
+        ($action:expr) => {{
+            match $action {
+                signin::Action::Redraw => {
+                    CURSOR_HIDDEN.store(aos_signin.welcoming(), Ordering::Relaxed);
+                    signin::render_status(info, &aos_signin);
+                }
+                signin::Action::Done => {
+                    CURSOR_HIDDEN.store(false, Ordering::Relaxed);
+                    signin_open = false;
+                    if show_update_after_signin {
+                        activate_application!(8);
+                    } else {
+                        redraw_shell!();
+                    }
+                }
+                signin::Action::None => {}
+            }
+        }};
     }
     loop {
         compositor_present(info, if mouse_ready { Some(&mouse) } else { None });
@@ -818,6 +900,13 @@ pub extern "sysv64" fn kernel_main(info_ptr: *const BootInfo) -> ! {
                 let click = mouse_ready && if absolute_mouse {
                     mouse.absolute_event(info)
                 } else { mouse.packet_byte(scan, info) };
+                if click && signin_open {
+                    mouse.erase(info);
+                    let action = aos_signin.click(info, mouse.x, mouse.y);
+                    signin_action!(action);
+                    mouse.draw(info);
+                    continue;
+                }
                 if click && oobe_open {
                     mouse.erase(info);
                     let action = aos_oobe.click(info, mouse.x, mouse.y);
@@ -831,6 +920,15 @@ pub extern "sysv64" fn kernel_main(info_ptr: *const BootInfo) -> ! {
                     setup_action!(action);
                     mouse.draw(info);
                     continue;
+                }
+                if click && WINDOW_VISIBLE.load(Ordering::Relaxed) && active == 7
+                    && !START_OPEN.load(Ordering::Relaxed) {
+                    if let Some(command) = write::toolbar_hit(info, mouse.x, mouse.y) {
+                        mouse.erase(info);
+                        write_command!(command);
+                        mouse.draw(info);
+                        continue;
+                    }
                 }
                 if click && WINDOW_VISIBLE.load(Ordering::Relaxed) && active == 8
                     && !START_OPEN.load(Ordering::Relaxed) {
@@ -1025,6 +1123,12 @@ pub extern "sysv64" fn kernel_main(info_ptr: *const BootInfo) -> ! {
             else if scan == 0x9d { ctrl = false; }
             else if scan == 0x2a || scan == 0x36 { shift = true; }
             else if scan == 0xaa || scan == 0xb6 { shift = false; }
+            else if scan & 0x80 == 0 && signin_open {
+                mouse.erase(info);
+                let action = aos_signin.key(scan);
+                signin_action!(action);
+                mouse.draw(info);
+            }
             else if scan & 0x80 == 0 && oobe_open {
                 mouse.erase(info);
                 let action = aos_oobe.key(scan, shift);
@@ -1118,27 +1222,10 @@ pub extern "sysv64" fn kernel_main(info_ptr: *const BootInfo) -> ! {
                     continue;
                 }
                 if active == 7 && selected == 7 {
-                    if ctrl && scan == 0x1f {
-                        let saved = disk.is_some_and(|root| save_text(root, b"DOCUMENTTXT",
-                            &write_buffer[..write_length]));
-                        if saved {
-                            disk = read_root_info();
-                            serial_write(b"AOS Write saved DOCUMENT.TXT\r\n");
-                        }
-                        render_write(info, &write_buffer[..write_length], write_cursor, saved);
-                        continue;
-                    }
-                    if ctrl && scan == 0x31 {
-                        write_length = 0;
-                        write_cursor = 0;
-                        write_dirty = true;
-                        continue;
-                    }
-                    if ctrl && scan == 0x18 {
-                        write_length = disk.and_then(|root| find_file(root, b"DOCUMENTTXT")
-                            .map(|file| read_file(root, file, &mut write_buffer))).unwrap_or(0);
-                        write_cursor = write_length;
-                        write_dirty = true;
+                    if ctrl && matches!(scan, 0x1f | 0x31 | 0x18) {
+                        mouse.erase(info);
+                        write_command!(match scan { 0x1f => write::SAVE, 0x31 => write::NEW, _ => write::OPEN });
+                        mouse.draw(info);
                         continue;
                     }
                     if !ctrl {
@@ -1152,11 +1239,13 @@ pub extern "sysv64" fn kernel_main(info_ptr: *const BootInfo) -> ! {
                                                          write_cursor - 1);
                                 write_cursor -= 1;
                                 write_length -= 1;
+                                write_modified = true;
                             }
                             0x53 if write_cursor < write_length => {
                                 write_buffer.copy_within(write_cursor + 1..write_length,
                                                          write_cursor);
                                 write_length -= 1;
+                                write_modified = true;
                             }
                             _ => {
                                 let letter = if scan == 0x1c { Some(b'\n') }
@@ -1168,6 +1257,7 @@ pub extern "sysv64" fn kernel_main(info_ptr: *const BootInfo) -> ! {
                                         write_buffer[write_cursor] = letter;
                                         write_cursor += 1;
                                         write_length += 1;
+                                        write_modified = true;
                                     }
                                 } else if scan != 0x01 { continue; }
                             }
@@ -1288,16 +1378,6 @@ pub extern "sysv64" fn kernel_main(info_ptr: *const BootInfo) -> ! {
                             disk.map_or(0, |root| native_program_count(root).saturating_sub(1)));
                         render_program_list(info, disk, program_selection);
                     }
-                    0x48 if active == 4 => {
-                        store_selection = store_selection.saturating_sub(1);
-                        render_store(info, &store_catalogue, store_count,
-                                     store_selection, store_status);
-                    }
-                    0x50 if active == 4 => {
-                        store_selection = (store_selection + 1).min(store_count.saturating_sub(1));
-                        render_store(info, &store_catalogue, store_count,
-                                     store_selection, store_status);
-                    }
                     0x1c => {
                         if selected != active {
                             active = selected;
@@ -1306,13 +1386,9 @@ pub extern "sysv64" fn kernel_main(info_ptr: *const BootInfo) -> ! {
                             if active == 1 {
                                 render_notes(info, &note_buffer[..note_length], false);
                             } else if active == 7 {
-                                render_write(info, &write_buffer[..write_length],
-                                             write_cursor, false);
+                                write::render(info, &write_buffer[..write_length], write_cursor, write_modified);
                             } else if active == 5 {
                                 render_program_list(info, disk, program_selection);
-                            } else if active == 4 {
-                                render_store(info, &store_catalogue, store_count,
-                                             store_selection, store_status);
                             } else if active == 3 {
                                 render_terminal(info, &terminal_output[..terminal_output_length],
                                                 &terminal_line[..terminal_length]);
@@ -1366,51 +1442,6 @@ pub extern "sysv64" fn kernel_main(info_ptr: *const BootInfo) -> ! {
                             } else {
                                 serial_write(b"AIS64 program load failed or faulted\r\n");
                             }
-                        } else if active == 4 {
-                            serial_write(b"AOS Store Enter received\r\n");
-                            if store_status != 1 {
-                                serial_write(b"AOS Store requesting catalogue\r\n");
-                                let length = store_fetch(b"L\n", &mut store_catalogue);
-                                if let Some(length) = length.filter(|n| n % 42 == 0) {
-                                    store_count = (length / 42).min(16);
-                                    store_selection = 0;
-                                    store_status = 1;
-                                    serial_write(b"AOS Store catalogue received\r\n");
-                                } else {
-                                    store_status = 3;
-                                    serial_write(b"AOS Store unavailable\r\n");
-                                }
-                            } else if store_count > 0 {
-                                let record = &store_catalogue[store_selection * 42..][..42];
-                                let mut request = [0u8; 11];
-                                let mut filename = [b' '; 11];
-                                request[0] = b'G';
-                                let mut n = 0usize;
-                                while n < 8 && record[n] != 0 {
-                                    request[1 + n] = record[n];
-                                    filename[n] = record[n];
-                                    n += 1;
-                                }
-                                request[1 + n] = b'\n';
-                                filename[8..11].copy_from_slice(b"AIS");
-                                let mut program = [0u8; 4096];
-                                let length = store_fetch(&request[..n + 2], &mut program);
-                                let valid = length.is_some_and(|size| size >= 17
-                                    && &program[..8] == AIS64_MAGIC);
-                                let saved = valid && disk.is_some_and(|root| {
-                                    save_text(root, &filename, &program[..length.unwrap()])
-                                });
-                                if saved {
-                                    disk = read_root_info();
-                                    store_status = 2;
-                                    serial_write(b"AOS Store installed native AIS64 app\r\n");
-                                } else {
-                                    store_status = 3;
-                                    serial_write(b"AOS Store install failed\r\n");
-                                }
-                            }
-                            render_store(info, &store_catalogue, store_count,
-                                         store_selection, store_status);
                         }
                     }
                     0x01 => {
@@ -1432,7 +1463,16 @@ pub extern "sysv64" fn kernel_main(info_ptr: *const BootInfo) -> ! {
             }
         }
         let now = TICKS.load(Ordering::Relaxed);
-        if oobe_open && now.wrapping_sub(last_frame) >= 2 {
+        if signin_open && now.wrapping_sub(last_frame) >= 2 {
+            last_frame = now;
+            let action = aos_signin.tick(now);
+            if action != signin::Action::None {
+                mouse.erase(info);
+                signin_action!(action);
+                mouse.draw(info);
+            }
+            compositor_present(info, if mouse_ready { Some(&mouse) } else { None });
+        } else if oobe_open && now.wrapping_sub(last_frame) >= 2 {
             last_frame = now;
             let action = aos_oobe.tick(now);
             if action != oobe::Action::None {
@@ -1459,7 +1499,7 @@ pub extern "sysv64" fn kernel_main(info_ptr: *const BootInfo) -> ! {
             }
             if write_dirty && active == 7 && WINDOW_VISIBLE.load(Ordering::Relaxed)
                 && !START_OPEN.load(Ordering::Relaxed) {
-                render_write(info, &write_buffer[..write_length], write_cursor, false);
+                write::render(info, &write_buffer[..write_length], write_cursor, write_modified);
                 write_dirty = false;
             }
             if TASKBAR_FOCUS.load(Ordering::Relaxed) != (selected * TASKBAR_TILE) as u64 {
@@ -1603,7 +1643,9 @@ fn install_timer(frames: &mut FrameAllocator<'_>) -> Option<u64> {
     Some(table)
 }
 
-const LABELS: [&str; 10] = ["Files", "Notes", "System", "Terminal", "Store", "Programs", "Power",
+/// App 4 was the Store, which has been removed; its slot stays empty so the
+/// other app ids keep their numbers.
+const LABELS: [&str; 10] = ["Files", "Notes", "System", "Terminal", "", "Programs", "Power",
                             "Write", "Update", "Install AOS"];
 const APP_COLOURS: [[u8; 3]; 10] = [
     [71, 148, 244], [245, 178, 75], [105, 145, 218], [38, 53, 86],
@@ -1617,6 +1659,28 @@ fn system_power_off() -> ! {
     outw(0x604, 0x2000);  // QEMU ACPI shutdown
     outw(0xb004, 0x2000); // Bochs/older QEMU shutdown
     loop { unsafe { asm!("hlt") }; }
+}
+
+/// CMOS byte (unused by the firmware) that asks the next boot of the live
+/// media to start straight into AOS Setup. CMOS RAM survives a reset.
+const INSTALLER_BOOT_REGISTER: u8 = 0x4c;
+const INSTALLER_BOOT_MAGIC: u8 = 0xa5;
+
+fn cmos_read(register: u8) -> u8 { outb(0x70, register); inb(0x71) }
+fn cmos_write(register: u8, value: u8) { outb(0x70, register); outb(0x71, value); }
+
+/// Reads and clears the "boot into AOS Setup" request.
+fn take_installer_boot() -> bool {
+    let requested = cmos_read(INSTALLER_BOOT_REGISTER) == INSTALLER_BOOT_MAGIC;
+    if requested { cmos_write(INSTALLER_BOOT_REGISTER, 0); }
+    requested
+}
+
+/// Install AOS: restart into the installer-only boot of the live media.
+fn restart_into_setup() -> ! {
+    cmos_write(INSTALLER_BOOT_REGISTER, INSTALLER_BOOT_MAGIC);
+    serial_write(b"AOS restarting into AOS Setup\r\n");
+    system_restart()
 }
 
 fn system_restart() -> ! {
@@ -1763,6 +1827,10 @@ fn render_window(info: &BootInfo, active: usize, disk: Option<RootInfo>,
             draw_text(info, x + 140, y + 282, profile.device(), 2, [49, 68, 105]);
             draw_text(info, x + 32, y + 312, "Region:", 2, [49, 68, 105]);
             draw_text(info, x + 140, y + 312, oobe::REGIONS[profile.region], 2, [49, 68, 105]);
+            draw_text(info, x + 32, y + 342, "Account:", 2, [49, 68, 105]);
+            draw_text(info, x + 140, y + 342, profile.user(), 2, [49, 68, 105]);
+            let role_x = x + 140 + text_width(profile.user(), 2) + text_width(" ", 2);
+            draw_text(info, role_x, y + 342, profile.role_name(), 2, [89, 104, 132]);
         }
         draw_text(info, x + 32, y + 252, "Timer: PIT at about 100 Hz", 2, [49, 68, 105]);
     } else if active == 6 {
@@ -2002,41 +2070,6 @@ fn render_notes(info: &BootInfo, text: &[u8], saved: bool) {
               1, [65, 87, 125]);
 }
 
-fn render_write(info: &BootInfo, text: &[u8], cursor: usize, saved: bool) {
-    let (x, y, width, height) = window_rect(info);
-    fill_rect(info, x + 16, y + 64, width - 32, height - 120, [237, 242, 251]);
-    fill_rect(info, x + 54, y + 68, width - 108, height - 128, [255, 255, 255]);
-    draw_text(info, x + 76, y + 82, "DOCUMENT.TXT", 2, [28, 52, 105]);
-    let mut column_px = 0usize;
-    let mut row = 0usize;
-    for (index, &byte) in text.iter().enumerate() {
-        if index == cursor && row < 19 {
-            fill_rect(info, x + 76 + column_px, y + 124 + row * 16,
-                      2, 12, [55, 120, 221]);
-        }
-        if byte == b'\r' { continue; }
-        if byte == b'\n' { column_px = 0; row += 1; continue; }
-        if row >= 19 { break; }
-        if column_px >= width - 150 { column_px = 0; row += 1; }
-        if (32..=126).contains(&byte) {
-            if let Ok(value) = core::str::from_utf8(&[byte]) {
-                draw_text(info, x + 76 + column_px, y + 124 + row * 16,
-                          value, 1, [36, 52, 87]);
-            }
-            column_px += char_advance(byte, 1);
-        }
-    }
-    if cursor == text.len() && row < 19 {
-        fill_rect(info, x + 76 + column_px, y + 124 + row * 16,
-                  2, 12, [55, 120, 221]);
-    }
-    fill_rect(info, x + 16, y + height - 60, width - 32, 28, [245, 248, 255]);
-    draw_text(info, x + 32, y + height - 54,
-              if saved { "Saved DOCUMENT.TXT" }
-              else { "Ctrl+N New   Ctrl+O Open   Ctrl+S Save   Arrows edit" },
-              1, [65, 87, 125]);
-}
-
 fn format_u32(mut n: u32, buf: &mut [u8; 16]) -> usize {
     if n == 0 {
         buf[0] = b'0';
@@ -2160,7 +2193,7 @@ fn terminal_command(disk: Option<RootInfo>, info: &BootInfo, line: &[u8], output
     if line == b"help" {
         return copy_output(
             output,
-            b"Commands: ls, cat FILE, clear, pwd, whoami, uname, echo TEXT,\n          date, uptime, neofetch, mem, ver, reboot, poweroff",
+            b"Commands: ls, cat FILE, clear, pwd, whoami, groups, uname, echo TEXT,\n          date, uptime, neofetch, mem, ver, reboot, poweroff",
         );
     }
     if line == b"ver" || line == b"uname" || line == b"uname -a" {
@@ -2169,6 +2202,9 @@ fn terminal_command(disk: Option<RootInfo>, info: &BootInfo, line: &[u8], output
         len += copy_output(&mut output[len..], update::running_label(&mut preview).as_bytes());
         len += copy_output(&mut output[len..], b" x86_64 UEFI freestanding-rust");
         return len;
+    }
+    if line == b"groups" {
+        return copy_output(output, if oobe::is_admin() { b"administrators users" } else { b"users" });
     }
     if line == b"whoami" {
         let mut login = [0u8; 40];
@@ -2281,7 +2317,7 @@ fn copy_output(output: &mut [u8], source: &[u8]) -> usize {
     length
 }
 
-fn store_serial_init() {
+fn bridge_serial_init() {
     const PORT: u16 = 0x2f8;
     outb(PORT + 1, 0);
     outb(PORT + 3, 0x80);
@@ -2292,7 +2328,7 @@ fn store_serial_init() {
     outb(PORT + 4, 0x0b);
 }
 
-fn store_byte_timeout(timeout: u64) -> Option<u8> {
+fn bridge_byte_timeout(timeout: u64) -> Option<u8> {
     const PORT: u16 = 0x2f8;
     let start = TICKS.load(Ordering::Relaxed);
     while TICKS.load(Ordering::Relaxed).wrapping_sub(start) < timeout {
@@ -2301,7 +2337,7 @@ fn store_byte_timeout(timeout: u64) -> Option<u8> {
     None
 }
 
-fn store_fetch_timeout(request: &[u8], output: &mut [u8], first_timeout: u64) -> Option<usize> {
+fn bridge_fetch_timeout(request: &[u8], output: &mut [u8], first_timeout: u64) -> Option<usize> {
     const PORT: u16 = 0x2f8;
     if !drivers::installed(drivers::BRIDGE) { return None; }
     // No UART at COM2 reads back 0xFF: fail at once instead of spinning.
@@ -2317,53 +2353,18 @@ fn store_fetch_timeout(request: &[u8], output: &mut [u8], first_timeout: u64) ->
         }
         outb(PORT, byte);
     }
-    if store_byte_timeout(first_timeout)? != b'K' { return None; }
-    let low = store_byte_timeout(200)?;
-    let high = store_byte_timeout(200)?;
+    if bridge_byte_timeout(first_timeout)? != b'K' { return None; }
+    let low = bridge_byte_timeout(200)?;
+    let high = bridge_byte_timeout(200)?;
     let length = u16::from_le_bytes([low, high]) as usize;
     if length > output.len() { return None; }
     let mut sum = 0u16;
     for slot in &mut output[..length] {
-        *slot = store_byte_timeout(200)?;
+        *slot = bridge_byte_timeout(200)?;
         sum = sum.wrapping_add(*slot as u16);
     }
-    let expected = u16::from_le_bytes([store_byte_timeout(200)?, store_byte_timeout(200)?]);
+    let expected = u16::from_le_bytes([bridge_byte_timeout(200)?, bridge_byte_timeout(200)?]);
     (sum == expected).then_some(length)
-}
-
-fn store_fetch(request: &[u8], output: &mut [u8]) -> Option<usize> {
-    store_fetch_timeout(request, output, 200)
-}
-
-fn render_store(info: &BootInfo, catalog: &[u8; 42 * 16], count: usize,
-                selected: usize, status: u8) {
-    let (x, y, width, _) = window_rect(info);
-    fill_rect(info, x + 16, y + 64, width - 32, 316, [245, 248, 255]);
-    draw_text(info, x + 32, y + 88, "AOS STORE", 2, [28, 52, 105]);
-    let hint = match status {
-        0 => "Press Enter to load the catalogue",
-        1 => "Up/Down select; Enter installs native AIS64",
-        2 => "Installed. Open Programs to run it.",
-        _ => "Store unavailable. Press Enter to retry.",
-    };
-    draw_text(info, x + 32, y + 126, hint, 1, [49, 68, 105]);
-    for index in 0..count.min(8) {
-        let record = &catalog[index * 42..][..42];
-        if index == selected {
-            fill_rect(info, x + 24, y + 160 + index * 28, width - 48, 26,
-                      [215, 232, 253]);
-        }
-        let name_end = record[..9].iter().position(|&byte| byte == 0).unwrap_or(8);
-        if let Ok(name) = core::str::from_utf8(&record[..name_end]) {
-            draw_text(info, x + 32, y + 166 + index * 28, name, 2, [37, 56, 98]);
-        }
-        let description = &record[11..42];
-        let end = description.iter().position(|&byte| byte == 0).unwrap_or(31);
-        if let Ok(label) = core::str::from_utf8(&description[..end]) {
-            draw_text(info, x + 248, y + 170 + index * 28,
-                      label, 1, [70, 91, 126]);
-        }
-    }
 }
 
 fn draw_linux_prompt_width() -> usize {
@@ -2584,13 +2585,13 @@ fn render_taskbar(info: &BootInfo, selected: usize) {
     mark_dirty(0, y, info.width, TASKBAR_BUFFER_HEIGHT);
 }
 
-const START_APPS: [usize; 9] = [0, 1, 7, 3, 5, 4, 2, 8, 9];
+const START_APPS: [usize; 8] = [0, 1, 7, 3, 5, 2, 8, 9];
 
 /// Install AOS is only offered while running live from the boot media.
 fn start_app_visible(app: usize) -> bool {
     app != 9 || USE_RAM_DISK.load(Ordering::Relaxed)
 }
-const START_PINS: [usize; 6] = [7, 1, 0, 2, 3, 4];
+const START_PINS: [usize; 6] = [7, 1, 0, 2, 3, 5];
 
 fn start_matches(app: usize, query: &[u8]) -> bool {
     let matches = |name: &str| name.as_bytes().windows(query.len()).any(|part|
@@ -2607,7 +2608,7 @@ fn start_app_count(query: &[u8]) -> usize {
 }
 
 fn start_menu_rect(info: &BootInfo) -> (usize, usize, usize, usize) {
-    let height = 620.min(info.height - TASKBAR_BUFFER_HEIGHT - 16);
+    let height = 572.min(info.height - TASKBAR_BUFFER_HEIGHT - 16);
     (0, info.height - TASKBAR_BUFFER_HEIGHT - height, 540.min(info.width), height)
 }
 
@@ -2668,8 +2669,12 @@ fn render_start_menu(info: &BootInfo, query: &[u8], selection: usize) {
     }
     blend_hline(info, x + 20, y + height - 58, width - 40, [190, 206, 235], 180);
     let profile = oobe::profile();
-    draw_text(info, x + 24, y + height - 37,
-              if profile.set { profile.user() } else { "Local session" }, 1, [89, 111, 152]);
+    if profile.set {
+        draw_text(info, x + 24, y + height - 47, profile.user(), 1, [46, 64, 100]);
+        draw_text(info, x + 24, y + height - 27, profile.role_name(), 1, [89, 111, 152]);
+    } else {
+        draw_text(info, x + 24, y + height - 37, "Local session", 1, [89, 111, 152]);
+    }
     rounded_rect(info, x + width - 148, y + height - 51, 44, 44, 12, APP_COLOURS[6], 255);
     draw_app_symbol(info, 6, x + width - 150, y + height - 53, APP_COLOURS[6]);
     draw_text(info, x + width - 96, y + height - 37, "Power", 1, [46, 64, 100]);
@@ -2739,12 +2744,6 @@ fn draw_app_symbol(info: &BootInfo, app: usize, x: usize, y: usize,
             rounded_rect(info, x + 7, y + 10, 34, 28, 5, [14, 26, 50], 255);
             draw_text(info, x + 12, y + 10, ">", 2, WHITE);
             rounded_rect(info, x + 26, y + 30, 10, 2, 1, WHITE, 255);
-        }
-        4 => { // Store: handled bag
-            circle(info, x + 24, y + 17, 9, WHITE, 255);
-            circle(info, x + 24, y + 17, 6, background, 255);
-            rounded_rect(info, x + 11, y + 17, 26, 23, 4, WHITE, 255);
-            fill_rect(info, x + 14, y + 22, 20, 2, [197, 235, 239]);
         }
         5 => { // Programs: app grid
             for row in 0..2 {

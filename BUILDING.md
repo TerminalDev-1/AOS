@@ -24,8 +24,8 @@ the loader and seed in a UEFI El Torito ISO. The build does not use 16-bit
 source or a BIOS disk image.
 
 Boot the live ISO in QEMU with `python aos/run.py`. The launcher always runs
-the host bridge on the guest's second serial port, which serves the Store
-catalogue and AOS Update. Live saves go to a RAM-backed data volume and
+the host bridge (`aos/bridge.py`) on the guest's second serial port, which
+serves AOS Update. Live saves go to a RAM-backed data volume and
 disappear on shutdown. Use `python aos/run.py --installed` for a combined
 EFI/data disk with persistent files. `python aos/install.py` refreshes that image while preserving
 its data partition. `python aos/run.py --folder` retains a virtual EFI folder
@@ -35,7 +35,11 @@ path for development, and `--skip-build` uses existing binaries.
 
 `python aos/run.py --with-disk` boots the live ISO with a blank 64 MB disk,
 `aos/out/target-disk.img`, attached. Open Start and choose **Install AOS**
-(or search "setup"). Setup is full-screen and modelled on Windows Setup:
+(or search "setup"). The machine restarts into an installer-only boot of the
+live media: a one-shot flag in a free CMOS byte (CMOS RAM survives a reset)
+tells the kernel to open Setup straight away, with no desktop. Cancelling
+Setup there restarts into the live desktop. Setup is full-screen and modelled
+on Windows Setup:
 language, Install now, license terms (Space ticks the box), drive selection,
 then "Installing AOS" with five steps and a restart countdown. It writes an
 MBR, a FAT16 EFI partition holding the loader and the FAT12 data volume,
@@ -55,12 +59,32 @@ saved to `SETTINGS.CFG` on the data volume and the marker is cleared. The name
 appears in the Start menu, the terminal prompt becomes `name@device`
 (`whoami`, `neofetch`), and System shows the device name and region.
 
+## Accounts and sign-in
+
+The account the OOBE creates is the device's **administrator**
+(`role=administrator` in `SETTINGS.CFG`; a `role=standard` account is a
+standard user). Every later boot of the installed disk opens on a Welcome
+sign-in screen: the account picture, name and role over the dimmed wallpaper,
+with the account already chosen, so Sign in (or Enter) signs in, shows
+"Welcome" and opens the desktop. Only an administrator can install updates or
+run Test update. The Start menu and System show the account and its role;
+`groups` in Terminal prints `administrators users` for an administrator.
+
+## Write
+
+Write is the document app. Its toolbar has New, Open and Save (also Ctrl+N,
+Ctrl+O and Ctrl+S) and shows whether the document is saved or edited. The
+document sits on a white page with word wrap, scrolls to follow the caret,
+shows lines that start with `# ` as headings, and has a status bar with the
+word and character count and the caret's line and column. Documents are plain
+text in `DOCUMENT.TXT`.
+
 ## Drivers
 
 The kernel always carries its basic drivers: the GOP display, PS/2 keyboard,
 PIT timer, ATA disk and FAT12. The others are installed on first setup only:
 PS/2 mouse, QEMU absolute pointer, CMOS real-time clock and the AOS bridge
-(COM2, used by Store and Update). During "Getting devices ready" AOS probes
+(COM2, used by Update). During "Getting devices ready" AOS probes
 for each device, starts its driver if the device is there (a missing device is
 skipped and logged), and records the installed drivers in `DRIVERS.CFG`.
 Later boots start only the drivers listed there. Until the mouse driver is
@@ -73,7 +97,7 @@ driver, as an installer environment.
 Start → **Update** checks for a newer preview build. AOS has no releases:
 the version is a preview build number, `preview-NNNN` internally and
 "Preview build N" on screen. AOS has no network stack, so the
-host bridge (`aos/store.py`) fetches `updates/manifest.json` and the files
+host bridge (`aos/bridge.py`) fetches `updates/manifest.json` and the files
 it lists from `TerminalDev-1/AOS` on GitHub, verifies their SHA-256, and
 streams them over COM2. AOS writes them to the data volume; after a restart
 the loader boots `KERNEL.ELF` from that volume when its preview build is newer
@@ -83,6 +107,17 @@ build number in `AOS_VERSION_MARKER` (`aos/kernel/src/update.rs`), run
 `updates/`. Set
 `AOS_UPDATE_SOURCE` to a folder or URL to test against another feed. Updates
 installed in a live session are lost on restart; install AOS to keep them.
+
+A release also carries the boot loader, `BOOTX64.EFI`, listed in the
+manifest apart from the files (kernels that predate loader updates never
+download it). When an updated kernel starts under an older loader (the
+loader's build is the version of the kernel embedded in it), it finishes the
+update before sign-in with a full-screen "Working on updates": it streams the
+new loader from the bridge into free clusters of the EFI partition AOS Setup
+created, writes its FAT chain, switches the `BOOTX64.EFI` directory entry in
+one sector write and frees the old copy last, so a power cut leaves one
+complete loader. The next boot runs the new loader. Disks not made by AOS
+Setup keep their loader.
 
 **Test update** (or T in the Update window) runs a real update without
 changing the version. It downloads the published kernel through the bridge

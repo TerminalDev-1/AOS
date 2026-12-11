@@ -9,7 +9,7 @@ from pathlib import Path
 
 from apps import install_demo_folder, install_hello
 from seed import build_seed
-from store import PORT as STORE_PORT, serve as serve_store
+from bridge import PORT as BRIDGE_PORT, serve as serve_bridge
 
 ROOT = Path(__file__).resolve().parent
 OUT = ROOT / "out"
@@ -120,8 +120,6 @@ def target_disk(size=64 * 1024 * 1024):
 def main():
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--skip-build", action="store_true")
-    parser.add_argument("--store", action="store_true",
-                        help="(kept for compatibility; the COM2 bridge always runs)")
     parser.add_argument("--resolution", metavar="WxH",
                         help="AOS screen size (default: largest that fits this screen unscaled)")
     parser.add_argument("--with-disk", action="store_true",
@@ -171,9 +169,9 @@ def main():
         cmd += media_args(code, vars_image, boot_image=boot_image,
                           integrated=args.installed)
     cmd += ["-serial", f"file:{serial.as_posix()}"]
-    # COM2 bridge: Store catalogue plus AOS Update from GitHub.
-    cmd += ["-serial", f"tcp:127.0.0.1:{STORE_PORT},server=on,wait=off"]
-    threading.Thread(target=serve_store, kwargs={"wait": 60}, daemon=True).start()
+    # COM2 bridge: AOS Update from GitHub.
+    cmd += ["-serial", f"tcp:127.0.0.1:{BRIDGE_PORT},server=on,wait=off"]
+    threading.Thread(target=serve_bridge, kwargs={"wait": 60}, daemon=True).start()
     print(f"[aos] booting UEFI image at {width}x{height}; serial log: {serial}", flush=True)
     subprocess.call(cmd)
 

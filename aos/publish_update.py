@@ -25,7 +25,10 @@ def kernel_version(elf: bytes) -> str:
     return match.group(1).decode()
 
 
-def publish(kernel=ROOT / "out" / "kernel.elf", updates=UPDATES, version=None):
+LOADER = ROOT / "out" / "esp" / "EFI" / "BOOT" / "BOOTX64.EFI"
+
+
+def publish(kernel=ROOT / "out" / "kernel.elf", updates=UPDATES, version=None, loader=LOADER):
     data = kernel.read_bytes()
     version = version or kernel_version(data)
     updates.mkdir(parents=True, exist_ok=True)
@@ -35,6 +38,13 @@ def publish(kernel=ROOT / "out" / "kernel.elf", updates=UPDATES, version=None):
         "files": [{"name": "KERNEL.ELF", "path": "KERNEL.ELF", "size": len(data),
                    "sha256": hashlib.sha256(data).hexdigest()}],
     }
+    if loader is not None:
+        # The boot loader (it embeds the kernel it was built with). Listed
+        # apart from "files": the kernel installs it after restarting.
+        image = loader.read_bytes()
+        shutil.copy2(loader, updates / "BOOTX64.EFI")
+        manifest["loader"] = {"name": "BOOTX64.EFI", "path": "BOOTX64.EFI", "size": len(image),
+                              "sha256": hashlib.sha256(image).hexdigest()}
     (updates / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n")
     return manifest
 

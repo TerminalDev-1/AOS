@@ -1,11 +1,17 @@
 {
-  "version": "preview-0001",
+  "version": "preview-0002",
   "files": [
     {
       "name": "KERNEL.ELF",
       "path": "KERNEL.ELF",
-      "size": 332760,
-      "sha256": "494761f63f3dc4723342588ba65caca6a9afec4216567985ba33dfa953bbf44b"
+      "size": 347312,
+      "sha256": "3691ae832ccf08ba34572c7510ec2c56c1a4ccc1b47c12b27da3bc8c79715716"
     }
-  ]
+  ],
+  "loader": {
+    "name": "BOOTX64.EFI",
+    "path": "BOOTX64.EFI",
+    "size": 2304000,
+    "sha256": "52a6c8a27480034600f5df02b1e654dbbfa0b26d64580b1ca25a3fc09d849822"
+  }
 }

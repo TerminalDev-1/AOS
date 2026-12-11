@@ -28,7 +28,7 @@ const CHUNK: usize = 32768;
 /// AOS ships as previews only: the version is a preview build number,
 /// "preview-NNNN". Bump it here before publishing a new preview to updates/.
 #[used]
-static AOS_VERSION_MARKER: &str = "AOS-KERNEL-VERSION:preview-0001\0";
+static AOS_VERSION_MARKER: &str = "AOS-KERNEL-VERSION:preview-0002\0";
 
 /// The running kernel's version ("preview-0001"), read from the marker the
 /// loader also checks.
@@ -39,10 +39,25 @@ pub(crate) fn kernel_version() -> &'static str {
 }
 
 /// The preview build number in "preview-NNNN".
-fn parse_version(text: &[u8]) -> Option<u32> {
+pub(crate) fn parse_version(text: &[u8]) -> Option<u32> {
     let digits = text.strip_prefix(b"preview-")?;
     if digits.is_empty() || digits.len() > 6 || !digits.iter().all(u8::is_ascii_digit) { return None; }
     Some(digits.iter().fold(0u32, |n, d| n * 10 + (d - b'0') as u32))
+}
+
+/// The build of the running boot loader: the version marker of the kernel
+/// embedded in its image (the loader's own copy of the tag is skipped).
+fn loader_build(info: &BootInfo) -> Option<u32> {
+    if info.loader_image.is_null() || info.loader_image_size == 0 { return None; }
+    let image = unsafe { core::slice::from_raw_parts(info.loader_image, info.loader_image_size) };
+    let tag = b"AOS-KERNEL-VERSION:";
+    image.windows(tag.len()).enumerate()
+        .filter(|(_, window)| *window == tag)
+        .find_map(|(at, _)| {
+            let rest = image.get(at + tag.len()..at + tag.len() + 16)?;
+            let end = rest.iter().position(|&b| b == 0)?;
+            parse_version(&rest[..end])
+        })
 }
 
 /// "Preview build 12" for a "preview-0012" version.
@@ -89,7 +104,7 @@ impl Update {
     /// GitHub can't be reached or the manifest is malformed.
     fn fetch_manifest(&mut self) -> Option<()> {
         let mut manifest = [0u8; 512];
-        let length = store_fetch_timeout(b"V\n", &mut manifest, 3000)?;
+        let length = bridge_fetch_timeout(b"V\n", &mut manifest, 3000)?;
         let mut lines = manifest[..length].split(|&b| b == b'\n').filter(|l| !l.is_empty());
         let version = lines.next().filter(|v| v.len() <= 16 && parse_version(v).is_some())?;
         self.latest[..version.len()].copy_from_slice(version);
@@ -149,7 +164,7 @@ impl Update {
             for i in (0..len).rev() { request[n] = digits[i]; n += 1; }
             request[n] = b'\n'; n += 1;
             let want = CHUNK.min(size - offset);
-            if store_fetch_timeout(&request[..n], &mut buffer[offset..offset + want], 1500) != Some(want) {
+            if bridge_fetch_timeout(&request[..n], &mut buffer[offset..offset + want], 1500) != Some(want) {
                 serial_write(b"AOS Update download failed\r\n");
                 return None;
             }
@@ -179,6 +194,9 @@ impl Update {
         if USE_RAM_DISK.load(Ordering::Relaxed) {
             return fail(self, "Install AOS first: the live session forgets files on restart.");
         }
+        if !oobe::is_admin() {
+            return fail(self, "Only an administrator can install updates.");
+        }
         self.test_step = "Contacting GitHub";
         progress(self);
         if self.fetch_manifest().is_none() {
@@ -205,6 +223,47 @@ impl Update {
         serial_write(b"AOS Update test ready to restart\r\n");
     }
 
+    /// After an update, a newer kernel can run under an older boot loader
+    /// (AOS Update first delivers the kernel). The loader embeds the kernel it
+    /// was built with, so its build is the version marker found inside it.
+    /// When that is older than this kernel, fetch the release's BOOTX64.EFI
+    /// and install it on the EFI partition AOS Setup created: the new copy
+    /// goes into free clusters, then the FAT chain, then the directory entry
+    /// is switched in one sector write, and the old clusters are freed last.
+    pub(crate) fn finish_loader(&mut self, info: &BootInfo, progress: &mut dyn FnMut(u32)) {
+        let Some(loader) = loader_build(info) else { return };
+        let Some(own) = parse_version(kernel_version().as_bytes()) else { return };
+        if loader >= own { return; }
+        serial_write(b"AOS Update: boot loader is older than the kernel, updating it\r\n");
+        progress(0);
+        let mut answer = [0u8; 64];
+        let Some(length) = bridge_fetch_timeout(b"L\n", &mut answer, 3000) else {
+            serial_write(b"AOS Update: no boot loader in this release\r\n");
+            return;
+        };
+        let line = answer[..length].split(|&b| b == b'\n').next().unwrap_or(&[]);
+        let Some(size) = line.strip_prefix(b"BOOTX64.EFI ")
+            .and_then(|digits| core::str::from_utf8(digits).ok())
+            .and_then(|digits| digits.trim().parse::<usize>().ok()) else { return };
+        if size == 0 || self.buffer == 0 { return; }
+        let ok = esp::replace_loader(size, |offset, chunk| {
+            let mut request = [0u8; 32];
+            let mut n = 0;
+            for &b in b"CBOOTX64.EFI," { request[n] = b; n += 1; }
+            let mut digits = [0u8; 10];
+            let (mut value, mut len) = (offset, 0);
+            loop { digits[len] = b'0' + (value % 10) as u8; len += 1; value /= 10; if value == 0 { break; } }
+            for i in (0..len).rev() { request[n] = digits[i]; n += 1; }
+            request[n] = b'\n';
+            n += 1;
+            let ok = bridge_fetch_timeout(&request[..n], chunk, 1500) == Some(chunk.len());
+            progress(((offset + chunk.len()) * 100 / size) as u32);
+            ok
+        });
+        serial_write(if ok { b"AOS Update installed the boot loader\r\n" }
+                     else { b"AOS Update could not install the boot loader\r\n" });
+    }
+
     /// Runs on the boot after a test update: the loader booted the test
     /// kernel, so remove it and report the result.
     pub(crate) fn finish_test(&mut self, disk: Option<RootInfo>) {
@@ -223,6 +282,11 @@ impl Update {
     pub(crate) fn install(&mut self, disk: Option<RootInfo>,
                           progress: &mut dyn FnMut(&Update)) -> bool {
         let Some(root) = disk else { self.state = FAILED; return false; };
+        if !oobe::is_admin() {
+            self.state = FAILED;
+            serial_write(b"AOS Update needs an administrator\r\n");
+            return false;
+        }
         if self.buffer == 0 { self.state = FAILED; return false; }
         self.state = DOWNLOADING;
         self.percent = 0;

@@ -14,7 +14,7 @@ from run import OUT, find_qemu, media_args, prepare
 from apps import install_demo_folder, install_hello
 from install import build_boot_image
 from publish_update import publish
-from store import UpdateFeed, serve as serve_bridge
+from bridge import UpdateFeed, serve as serve_bridge
 from qemu import Machine, free_port
 
 NEW_VERSION = b"preview-9999"

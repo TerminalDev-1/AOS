@@ -241,7 +241,7 @@ def main():
         machine.screenshot(str(OUT / "aos-desktop-preview.png"))
         click(28, height - 28)
         wait_log(b"AOS Start menu opened", 2)
-        menu_y = height - 56 - min(620, height - 72)
+        menu_y = height - 56 - min(572, height - 72)
         click(470, menu_y + 198)
         wait_log(b"AOS Start launched: Notes")
         click(28, height - 28)

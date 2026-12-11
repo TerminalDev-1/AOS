@@ -202,8 +202,9 @@ fn checkbox(info: &BootInfo, x: usize, y: usize, checked: bool, label: &str) {
     if !checked {
         rounded_rect(info, x + 1, y + 3, 16, 16, 2, [255, 255, 255], 255);
     } else {
-        for step in 0..5 { fill_rect(info, x + 4 + step, y + 10 + step, 2, 2, [255, 255, 255]); }
-        for step in 0..8 { fill_rect(info, x + 8 + step, y + 14 - step, 2, 2, [255, 255, 255]); }
+        // Tick centred in the 18 px box (box centre x+9, y+11): x 4..15, y 7..15.
+        for step in 0..4 { fill_rect(info, x + 4 + step, y + 10 + step, 2, 2, [255, 255, 255]); }
+        for step in 0..7 { fill_rect(info, x + 7 + step, y + 13 - step, 2, 2, [255, 255, 255]); }
     }
     draw_text(info, x + 28, y + 2, label, 1, INK);
 }

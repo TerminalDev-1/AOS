@@ -24,7 +24,7 @@ const PAGE_HI: u8 = 4;
 const PAGE_DEVICES: u8 = 5;
 
 /// Ticks each driver stays on screen while it installs.
-const DRIVER_DWELL: u64 = 70;
+const DRIVER_DWELL: u64 = 240;
 
 // ---------------------------------------------------------------- profile
 
@@ -34,12 +34,25 @@ pub(crate) struct Profile {
     device: [u8; 15],
     device_len: usize,
     pub(crate) region: usize,
+    pub(crate) role: u8,
     pub(crate) set: bool,
 }
 
+/// Account roles. The account the OOBE creates is the device's administrator.
+pub(crate) const ROLE_ADMINISTRATOR: u8 = 0;
+pub(crate) const ROLE_STANDARD: u8 = 1;
+
 static mut PROFILE: Profile = Profile {
-    user: [0; 20], user_len: 0, device: [0; 15], device_len: 0, region: 0, set: false,
+    user: [0; 20], user_len: 0, device: [0; 15], device_len: 0, region: 0,
+    role: ROLE_ADMINISTRATOR, set: false,
 };
+
+/// Whether the signed-in account may change the system (install updates).
+/// The live session, with no account, acts as an administrator.
+pub(crate) fn is_admin() -> bool {
+    let p = profile();
+    !p.set || p.role == ROLE_ADMINISTRATOR
+}
 
 pub(crate) fn profile() -> &'static Profile {
     unsafe { &*core::ptr::addr_of!(PROFILE) }
@@ -51,6 +64,9 @@ impl Profile {
     }
     pub(crate) fn device(&self) -> &str {
         core::str::from_utf8(&self.device[..self.device_len]).unwrap_or("")
+    }
+    pub(crate) fn role_name(&self) -> &'static str {
+        if self.role == ROLE_ADMINISTRATOR { "Administrator" } else { "Standard user" }
     }
 }
 
@@ -82,6 +98,8 @@ pub(crate) fn load(disk: Option<RootInfo>) {
         } else if let Some(value) = line.strip_prefix(b"device=") {
             p.device_len = value.len().min(15);
             p.device[..p.device_len].copy_from_slice(&value[..p.device_len]);
+        } else if let Some(value) = line.strip_prefix(b"role=") {
+            p.role = if value == b"standard" { ROLE_STANDARD } else { ROLE_ADMINISTRATOR };
         } else if let Some(value) = line.strip_prefix(b"region=") {
             if let Some(index) = REGIONS.iter().position(|r| r.as_bytes() == value) { p.region = index; }
         }
@@ -94,7 +112,7 @@ fn save(root: RootInfo, oobe: &Oobe) -> bool {
     let mut n = 0;
     for part in [&b"user="[..], &oobe.user[..oobe.user_len], b"\ndevice=",
                  &oobe.device[..oobe.device_len], b"\nregion=",
-                 REGIONS[oobe.region].as_bytes(), b"\n"] {
+                 REGIONS[oobe.region].as_bytes(), b"\nrole=administrator\n"] {
         text[n..n + part.len()].copy_from_slice(part);
         n += part.len();
     }
@@ -270,6 +288,7 @@ impl Oobe {
         p.device = self.device;
         p.device_len = self.device_len;
         p.region = self.region;
+        p.role = ROLE_ADMINISTRATOR;
         p.set = true;
         serial_write(if saved && cleared { b"AOS OOBE finished\r\n" } else { b"AOS OOBE could not save\r\n" });
         saved && cleared
@@ -419,7 +438,7 @@ pub(crate) fn render(info: &BootInfo, oobe: &Oobe) {
         }
         PAGE_USER => {
             text_box(info, cx, y + 160, right - cx, &oobe.user[..oobe.user_len], "Your name");
-            draw_text(info, cx, y + 222, "AOS greets you with it and uses it for your account.", 1, MUTED);
+            draw_text(info, cx, y + 222, "This first account is the device's administrator.", 1, MUTED);
         }
         _ => {
             let (line, colour): (&str, [u8; 3]) = match oobe.update_result {
@@ -457,6 +476,22 @@ fn render_hi(info: &BootInfo, oobe: &Oobe) {
         "Let's start"
     };
     full_screen(info, now, message, "Don't turn off your PC", "");
+}
+
+/// "Working on updates": shown while an update finishes after a restart.
+pub(crate) fn working_on_updates(info: &BootInfo, percent: u32) {
+    let mut line = [0u8; 24];
+    let mut n = 0;
+    let percent = percent.min(100);
+    if percent >= 100 { line[..3].copy_from_slice(b"100"); n = 3; } else {
+        if percent >= 10 { line[n] = b'0' + (percent / 10) as u8; n += 1; }
+        line[n] = b'0' + (percent % 10) as u8;
+        n += 1;
+    }
+    line[n..n + 10].copy_from_slice(b"% complete");
+    n += 10;
+    let sub = core::str::from_utf8(&line[..n]).unwrap_or("");
+    full_screen(info, TICKS.load(Ordering::Relaxed), "Working on updates", sub, "Don't turn off your PC");
 }
 
 /// "Getting devices ready": the percentage and the driver being installed.
@@ -503,13 +538,14 @@ fn full_screen(info: &BootInfo, now: u64, message: &str, sub: &str, detail: &str
         draw_text(info, (info.width - text_width(detail, 1)) / 2, cy + 74, detail, 1, [170, 178, 220]);
     }
     // Spinner: five dots easing round a ring (fixed-point, no floats).
-    const RING: [(i32, i32); 32] = [(0, 30), (6, 29), (11, 28), (17, 25), (21, 21), (25, 17), (28, 11), (29, 6), (30, 0), (29, -6), (28, -11), (25, -17), (21, -21), (17, -25), (11, -28), (6, -29), (0, -30), (-6, -29), (-11, -28), (-17, -25), (-21, -21), (-25, -17), (-28, -11), (-29, -6), (-30, 0), (-29, 6), (-28, 11), (-25, 17), (-21, 21), (-17, 25), (-11, 28), (-6, 29)];
+    // Clockwise on screen: bottom, left, top, right.
+    const RING: [(i32, i32); 32] = [(0, 30), (-6, 29), (-11, 28), (-17, 25), (-21, 21), (-25, 17), (-28, 11), (-29, 6), (-30, 0), (-29, -6), (-28, -11), (-25, -17), (-21, -21), (-17, -25), (-11, -28), (-6, -29), (0, -30), (6, -29), (11, -28), (17, -25), (21, -21), (25, -17), (28, -11), (29, -6), (30, 0), (29, 6), (28, 11), (25, 17), (21, 21), (17, 25), (11, 28), (6, 29)];
     let sx = info.width / 2;
     let sy = cy + 160;
     // Position on the ring over one turn, slow at the bottom and fast over the top.
-    const EASE: [u8; 64] = [0,0,0,0,1,1,1,1,1,2,2,2,2,3,3,4,4,5,5,6,6,7,8,9,9,10,11,12,13,13,14,15,16,17,18,19,19,20,21,22,23,23,24,25,26,26,27,27,28,28,29,29,30,30,30,30,31,31,31,31,31,0,0,0];
+    const EASE: [u8; 64] = [0,0,1,1,1,2,2,2,3,3,3,4,4,5,5,6,6,7,7,8,8,9,9,10,11,11,12,13,13,14,15,15,16,17,17,18,19,19,20,21,21,22,23,23,24,24,25,25,26,26,27,27,28,28,29,29,29,30,30,30,31,31,31,0];
     for dot in 0..5u64 {
-        let t = (now / 2 + 64 - dot * 5) % 64;
+        let t = (now / 2 + 64 - dot * 6) % 64;
         let (dx, dy) = RING[EASE[t as usize] as usize];
         circle(info, (sx as i32 + dx) as usize, (sy as i32 + dy) as usize, 4, [255, 255, 255], 255);
     }

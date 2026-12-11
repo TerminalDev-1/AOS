@@ -197,11 +197,12 @@ fn render_boot_logo(graphics: &mut GraphicsOutput, width: usize, height: usize) 
         let centre = sp as f32 / 2.0;
         let ring = 30.0f32;
         for dot in 0..5 {
-            let t = (f as f32 - dot as f32 * 3.2) / period;
-            if t < 0.0 { continue; }
+            // Start already in orbit (one period in), so the dots never
+            // begin stacked on one point and spring apart.
+            let t = (f as f32 + period - dot as f32 * 5.0) / period;
             let phase = t - (t as i32) as f32;
             let tau = 6.283_185_3f32;
-            let angle = tau * (phase - 0.13 * sin_f32(tau * phase));
+            let angle = tau * (phase - 0.06 * sin_f32(tau * phase));
             let dx = sin_f32(angle) * -ring;
             let dy = sin_f32(angle + tau / 4.0) * ring;
             let (px, py) = (centre + dx, centre + dy);

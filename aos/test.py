@@ -4,7 +4,6 @@ import os
 import shutil
 import struct
 import sys
-import threading
 import time
 from pathlib import Path
 
@@ -13,9 +12,8 @@ from PIL import Image, ImageChops
 from run import OUT, ROOT, find_qemu, media_args, prepare
 from apps import MAGIC, install_binary, install_demo_folder, install_hello
 from install import DATA_PARTITION_START, build_boot_image
-from store import serve as serve_store
 
-from qemu import Machine, free_port
+from qemu import Machine
 
 
 def main():
@@ -42,15 +40,11 @@ def main():
     serial = OUT / "test-serial.log"
     serial.unlink(missing_ok=True)
     os.environ["QEMU"] = find_qemu()
-    store_port = free_port()
     extra = media_args(code, vars_image, boot_image=boot_image, integrated=True) + [
         "-machine", "pc,vmport=off",  # Exercise the relative PS/2 fallback.
         "-serial", f"file:{serial.as_posix()}",
-        "-serial", f"tcp:127.0.0.1:{store_port},server=on,wait=off",
     ]
     with Machine(None, mem=256, cpu="qemu64", boot="c", snapshot=False, extra=extra) as m:
-        store_thread = threading.Thread(target=serve_store, args=(store_port,), daemon=True)
-        store_thread.start()
         deadline = time.time() + 30
         while time.time() < deadline:
             if serial.exists() and b"Framebuffer painted by kernel" in serial.read_bytes():
@@ -152,8 +146,7 @@ def main():
         assert b"AIS64 program executed: Hello from AOS!" in serial.read_bytes(), \
             "native 64-bit AIS demo did not run"
         m.key("left")
-        m.key("left")
-        m.key("left")
+        m.key("left")                       # Programs -> Terminal -> Write
         m.key("ret")
         m.type("abc")
         m.key("left")
@@ -165,28 +158,11 @@ def main():
         m.screenshot(str(OUT / "write-preview.png"))
         m.key("esc")
         for _ in range(4):
-            m.key("right")
+            m.key("right")                  # Clamps on Programs, the last tile.
         m.key("ret")
-        time.sleep(1)
-        m.key("ret")
-        time.sleep(3)
-        assert b"AOS Store catalogue received" in serial.read_bytes(), \
-            "native Store did not fetch its catalogue over COM2"
-        m.key("ret")
-        time.sleep(.4)
-        assert b"AOS Store installed native AIS64 app" in serial.read_bytes(), \
-            "native Store did not install an app"
-        m.key("right")
-        m.key("ret")
+        time.sleep(.5)
         m.key("down")
-        m.key("down")
-        m.key("down")
-        m.key("ret")
-        time.sleep(.3)
-        assert b"AIS64 program executed: Welcome from the AOS Store!" in serial.read_bytes(), \
-            "Store-installed app did not execute in ring 3"
-        time.sleep(1)
-        m.key("up")
+        m.key("down")                       # HELLO, FAULT64, SPIN64
         time.sleep(.3)
         m.key("ret")
         deadline = time.time() + 15
@@ -249,7 +225,6 @@ def main():
         volume.seek((data_lba + document_cluster - 2) * 512)
         assert volume.read(document_size) == b"abXc", \
             "AOS Write insertion or save failed"
-        assert b"WELCOME AIS" in root, "Store-installed app missing from FAT12 root"
     with boot_image.open("rb") as installed:
         installed.seek(DATA_PARTITION_START * 512)
         saved_volume = installed.read(data_image.stat().st_size)
@@ -259,7 +234,7 @@ def main():
         installed.seek(DATA_PARTITION_START * 512)
         assert installed.read(len(saved_volume)) == saved_volume, \
             "reinstalling the EFI bootloader erased AOS files"
-    print(f"[PASS] AOS UEFI, graphics, mouse, FAT12, Write, Store and protected AIS64 apps at {width}x{height}")
+    print(f"[PASS] AOS UEFI, graphics, mouse, FAT12, Write and protected AIS64 apps at {width}x{height}")
 
 
 if __name__ == "__main__":
