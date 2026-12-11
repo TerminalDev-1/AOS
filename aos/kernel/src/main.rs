@@ -588,13 +588,7 @@ pub extern "sysv64" fn kernel_main(info_ptr: *const BootInfo) -> ! {
 
     // QEMU/EDK2 keeps the linear framebuffer mapping live after the handoff.
     // A page-table manager must map it explicitly before replacing that map.
-    // Booted from the live media to install: Setup only, no desktop.
-    let installer_boot = take_installer_boot() && USE_RAM_DISK.load(Ordering::Relaxed);
-    if installer_boot {
-        paint_wallpaper(info);
-    } else {
-        render_desktop(info, disk);
-    }
+    render_desktop(info, disk);
     compositor_present(info, None);
     serial_write(b"Framebuffer painted by kernel\r\n");
     // Installable drivers start only once first setup has installed them.
@@ -645,12 +639,6 @@ pub extern "sysv64" fn kernel_main(info_ptr: *const BootInfo) -> ! {
     let mut aos_update = update::Update::new(update_buffer, UPDATE_PAGES * 4096);
     let mut aos_setup = setup::Setup::new();
     let mut setup_open = false;
-    if installer_boot {
-        setup_open = true;
-        serial_write(b"AOS Setup boot: installer only\r\n");
-        setup::render(info, &aos_setup);
-        compositor_present(info, None);
-    }
     let mut aos_oobe = oobe::Oobe::new();
     let mut oobe_open = oobe::pending();
     // After an update the boot loader may still be the older one: finish
@@ -664,7 +652,7 @@ pub extern "sysv64" fn kernel_main(info_ptr: *const BootInfo) -> ! {
     }
     // Installed AOS with an account: sign in first.
     let mut aos_signin = signin::SignIn::new();
-    let mut signin_open = !oobe_open && !installer_boot && oobe::profile().set
+    let mut signin_open = !oobe_open && oobe::profile().set
         && !USE_RAM_DISK.load(Ordering::Relaxed);
     let mut show_update_after_signin = false;
     if signin_open {
@@ -706,11 +694,6 @@ pub extern "sysv64" fn kernel_main(info_ptr: *const BootInfo) -> ! {
     }
     macro_rules! close_setup {
         () => {{
-            if installer_boot {
-                // Cancelling the installer boot goes back to the live desktop.
-                serial_write(b"AOS Setup cancelled\r\n");
-                system_restart();
-            }
             setup_open = false;
             serial_write(b"AOS Setup closed\r\n");
             redraw_shell!();
@@ -869,7 +852,12 @@ pub extern "sysv64" fn kernel_main(info_ptr: *const BootInfo) -> ! {
     }
     macro_rules! activate_application {
         ($app:expr) => {{ if $app == 9 {
-            restart_into_setup();
+            START_OPEN.store(false, Ordering::Relaxed);
+            START_POWER_OPEN.store(false, Ordering::Relaxed);
+            aos_setup = setup::Setup::new();
+            setup_open = true;
+            setup::render(info, &aos_setup);
+            serial_write(b"AOS Setup opened\r\n");
         } else {
             selected = $app;
             active = selected;
@@ -1681,28 +1669,6 @@ fn system_power_off() -> ! {
     outw(0x604, 0x2000);  // QEMU ACPI shutdown
     outw(0xb004, 0x2000); // Bochs/older QEMU shutdown
     loop { unsafe { asm!("hlt") }; }
-}
-
-/// CMOS byte (unused by the firmware) that asks the next boot of the live
-/// media to start straight into AOS Setup. CMOS RAM survives a reset.
-const INSTALLER_BOOT_REGISTER: u8 = 0x4c;
-const INSTALLER_BOOT_MAGIC: u8 = 0xa5;
-
-fn cmos_read(register: u8) -> u8 { outb(0x70, register); inb(0x71) }
-fn cmos_write(register: u8, value: u8) { outb(0x70, register); outb(0x71, value); }
-
-/// Reads and clears the "boot into AOS Setup" request.
-fn take_installer_boot() -> bool {
-    let requested = cmos_read(INSTALLER_BOOT_REGISTER) == INSTALLER_BOOT_MAGIC;
-    if requested { cmos_write(INSTALLER_BOOT_REGISTER, 0); }
-    requested
-}
-
-/// Install AOS: restart into the installer-only boot of the live media.
-fn restart_into_setup() -> ! {
-    cmos_write(INSTALLER_BOOT_REGISTER, INSTALLER_BOOT_MAGIC);
-    serial_write(b"AOS restarting into AOS Setup\r\n");
-    system_restart()
 }
 
 fn system_restart() -> ! {

@@ -1,5 +1,5 @@
-"""AOS Setup end to end: boot the live ISO with a blank disk, restart into
-the installer-only boot, walk through the Windows-style installer, boot the
+"""AOS Setup end to end: boot the live ISO with a blank disk, open AOS
+Setup from Start, walk through the Windows-style installer, boot the
 installed disk on its own through the OOBE and the sign-in screen, then
 update it with AOS Update, including the boot loader."""
 
@@ -70,13 +70,9 @@ def main():
         wait_log(b"AOS Start menu opened")
         m.type("setup")
         m.key("ret")
-        # Install AOS restarts into the installer-only boot of the live media.
-        wait_log(b"AOS restarting into AOS Setup")
-        wait_log(b"Framebuffer painted by kernel", 2, timeout=60)
-        wait_log(b"AOS Setup boot: installer only")
-        log = serial.read_bytes()
-        assert b"AOS Start menu opened" not in log.split(b"AOS restarting into AOS Setup")[1], \
-            "installer boot showed the desktop"
+        # Install AOS opens Setup straight away, without restarting.
+        wait_log(b"AOS Setup opened")
+        assert b"AOS restart requested" not in serial.read_bytes(), "Install AOS restarted the PC"
         time.sleep(.6)
         m.screenshot(str(OUT / "setup-language-preview.png"))
         m.key("ret")

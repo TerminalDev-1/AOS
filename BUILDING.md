@@ -35,10 +35,8 @@ path for development, and `--skip-build` uses existing binaries.
 
 `python aos/run.py --with-disk` boots the live ISO with a blank 64 MB disk,
 `aos/out/target-disk.img`, attached. Open Start and choose **Install AOS**
-(or search "setup"). The machine restarts into an installer-only boot of the
-live media: a one-shot flag in a free CMOS byte (CMOS RAM survives a reset)
-tells the kernel to open Setup straight away, with no desktop. Cancelling
-Setup there restarts into the live desktop. Setup is full-screen and modelled
+(or search "setup"); Setup opens straight away, without restarting.
+Setup is full-screen and modelled
 on Windows Setup:
 language, Install now, license terms (Space ticks the box), drive selection,
 then "Installing AOS" with five steps and a restart countdown. It writes an
@@ -147,6 +145,15 @@ live from RAM. If the loader cannot start AOS, it stops with the reason on
 screen instead of returning to the firmware, which would boot the next entry.
 The loader keeps everything it hands the kernel below 4 GiB, because the
 kernel maps only the first 4 GiB.
+
+Outside QEMU the loader switches to the display's native resolution: the
+preferred timing in the EDID the firmware read from the panel, or the
+largest mode the firmware offers when there is no EDID. (QEMU's firmware
+publishes no EDID, so it keeps the size `run.py` requests. QEMU's standard
+VGA also rounds a 1366-pixel width to 1360 while its firmware still writes
+1366-pixel rows, so 1366x768 looks skewed in QEMU only.) Setup cannot install
+on most PCs yet: AOS drives disks only through the legacy IDE interface, and
+it reports "We couldn't find any drives" on a SATA disk in AHCI mode.
 
 ## Input
 

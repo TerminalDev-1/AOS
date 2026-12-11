@@ -30,7 +30,7 @@ with EDK2, not on real hardware.
    boots an installed disk in QEMU; the second boots the ISO without a writable
    disk and checks the live RAM volume, taskbar, Start menu, window controls,
    cursor and neon boot logo; the third installs AOS onto a blank disk with
-   AOS Setup (via the installer-only reboot), walks the first-boot OOBE
+   AOS Setup, walks the first-boot OOBE
    (driver install, profile), signs in, and updates the installed disk's
    kernel and boot loader with AOS Update; the fourth runs Test update (install, reboot into it,
    removal) and delivers a newer kernel with AOS Update. AOS ships preview

@@ -9,7 +9,7 @@ use core::ptr::{copy_nonoverlapping, write_bytes};
 use core::time::Duration;
 use uefi::mem::memory_map::{MemoryMap, MemoryType};
 use uefi::prelude::*;
-use uefi::proto::console::gop::{BltOp, BltPixel, BltRegion, GraphicsOutput};
+use uefi::proto::console::gop::{BltOp, BltPixel, BltRegion, EdidDiscovered, GraphicsOutput};
 use uefi::{Status, boot};
 
 const KERNEL: &[u8] = include_bytes!("../out/kernel.elf");
@@ -250,6 +250,30 @@ fn u64_at(bytes: &[u8], offset: usize) -> Option<u64> {
 /// The resolution run.py asks for through QEMU's firmware configuration
 /// device (`-fw_cfg name=opt/aos/resolution,string=WxH`). On other machines
 /// the device is absent and the firmware's default mode is kept.
+/// The display's native resolution, from the first detailed timing of the
+/// EDID the firmware read from it (the panel's preferred mode).
+fn native_resolution(screen: Handle) -> Option<(usize, usize)> {
+    let params = boot::OpenProtocolParams { handle: screen, agent: boot::image_handle(), controller: None };
+    let discovered = unsafe {
+        boot::open_protocol::<EdidDiscovered>(params, boot::OpenProtocolAttributes::GetProtocol)
+    }.ok()?;
+    let edid = discovered.edid()?;
+    if edid.len() < 128 || edid[..8] != [0, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0] { return None; }
+    let width = edid[56] as usize | (edid[58] as usize & 0xf0) << 4;
+    let height = edid[59] as usize | (edid[61] as usize & 0xf0) << 4;
+    (width > 0 && height > 0).then_some((width, height))
+}
+
+/// QEMU's fw_cfg device answers with its signature; real PCs read back 0xff.
+fn running_in_qemu() -> bool {
+    unsafe { core::arch::asm!("out dx, ax", in("dx") 0x510u16, in("ax") 0u16) }
+    let mut signature = [0u8; 4];
+    for byte in signature.iter_mut() {
+        unsafe { core::arch::asm!("in al, dx", out("al") *byte, in("dx") 0x511u16) }
+    }
+    signature == *b"QEMU"
+}
+
 fn requested_resolution() -> Option<(usize, usize)> {
     fn select(key: u16) {
         unsafe { core::arch::asm!("out dx, ax", in("dx") 0x510u16, in("ax") key) }
@@ -432,7 +456,18 @@ fn main() -> Status {
     let Ok(mut graphics) = boot::open_protocol_exclusive::<GraphicsOutput>(handle) else {
         halt(Some(handle), "could not open the graphics output", Status::DEVICE_ERROR);
     };
-    if let Some(wanted) = requested_resolution() {
+    // QEMU: the size run.py asked for. A real PC: the panel's native mode,
+    // instead of whatever (often low, stretched) mode the firmware left.
+    let wanted = requested_resolution()
+        .or_else(|| native_resolution(handle).inspect(|(w, h)|
+            uefi::println!("AOS: screen reports native {}x{}", w, h)))
+        .or_else(|| {
+            // A real PC without EDID: a laptop's largest mode is its panel.
+            if running_in_qemu() { return None; }
+            graphics.modes().map(|mode| mode.info().resolution())
+                .max_by_key(|(w, h)| w * h)
+        });
+    if let Some(wanted) = wanted {
         let mode = graphics.modes().find(|mode| mode.info().resolution() == wanted);
         match mode {
             Some(mode) if graphics.set_mode(&mode).is_ok() =>
