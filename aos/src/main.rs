@@ -360,6 +360,23 @@ fn updated_kernel() -> Option<(alloc::vec::Vec<u8>, u32)> {
     newer
 }
 
+/// True when this loader was started from installation media: a USB stick or
+/// an optical disc. AOS then runs live from RAM and never touches the internal
+/// disk except through Setup.
+fn from_install_media() -> bool {
+    use uefi::proto::device_path::{DeviceSubType, DeviceType, LoadedImageDevicePath};
+    let handle = boot::image_handle();
+    let params = boot::OpenProtocolParams { handle, agent: handle, controller: None };
+    let Ok(path) = (unsafe {
+        boot::open_protocol::<LoadedImageDevicePath>(params, boot::OpenProtocolAttributes::GetProtocol)
+    }) else { return false };
+    path.node_iter().any(|node| matches!(node.full_type(),
+        (DeviceType::MESSAGING, DeviceSubType::MESSAGING_USB)
+        | (DeviceType::MESSAGING, DeviceSubType::MESSAGING_USB_CLASS)
+        | (DeviceType::MESSAGING, DeviceSubType::MESSAGING_USB_WWID)
+        | (DeviceType::MEDIA, DeviceSubType::MEDIA_CD_ROM)))
+}
+
 /// This loader's own BOOTX64.EFI, which AOS Setup copies to the target disk.
 fn own_image() -> Option<alloc::vec::Vec<u8>> {
     let proto = boot::get_image_file_system(boot::image_handle()).ok()?;
@@ -523,6 +540,7 @@ fn main() -> Status {
         loader_image: installer,
         loader_image_size: installer_size,
         kernel_source,
+        install_media: from_install_media() as u32,
     };
     drop(framebuffer);
     drop(graphics);

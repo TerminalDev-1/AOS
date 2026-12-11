@@ -1,6 +1,6 @@
 #![no_std]
 
-pub const BOOT_INFO_VERSION: u32 = 3;
+pub const BOOT_INFO_VERSION: u32 = 4;
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -27,4 +27,8 @@ pub struct BootInfo {
     pub loader_image_size: usize,
     /// 0 = the kernel built into the loader, 1 = KERNEL.ELF from AOS Update.
     pub kernel_source: u32,
+    /// Non-zero when the loader was started from installation media (a USB
+    /// stick or an optical disc): AOS then runs live and leaves the internal
+    /// disk alone until Setup installs onto it.
+    pub install_media: u32,
 }

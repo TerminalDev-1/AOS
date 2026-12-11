@@ -21,10 +21,6 @@ def main():
     data_image = OUT / "test-data.img"
     shutil.copy2(OUT / "seed.img", data_image)
     install_hello(data_image)
-    fault_app = MAGIC + struct.pack("<II", 2, 0) + b"\x0f\x0b"
-    install_binary(data_image, b"FAULT64 AIS", fault_app)
-    spin_app = MAGIC + struct.pack("<II", 2, 0) + b"\xeb\xfe"
-    install_binary(data_image, b"SPIN64  AIS", spin_app)
     install_demo_folder(data_image)
     with data_image.open("rb") as source:
         boot = source.read(512)
@@ -58,7 +54,7 @@ def main():
             "AIS64 user runtime did not install a separate address space"
         assert b"PIT timer ticks confirmed" in serial.read_bytes(), \
             "kernel timer did not fire"
-        assert b"AOS FAT12 volume found on IDE" in serial.read_bytes(), \
+        assert b"AOS data volume found on IDE" in serial.read_bytes(), \
             "kernel did not read the existing AOS filesystem"
         assert b"PS/2 mouse enabled" in serial.read_bytes(), \
             "kernel did not enable mouse input"
@@ -141,14 +137,13 @@ def main():
         m.key("ret")
         time.sleep(.3)
         m.screenshot(str(OUT / "linux-terminal-preview.png"))
-        m.key("right")                      # Terminal -> Programs
+        m.key("right")                      # Terminal -> ADisk
         m.key("ret")
-        m.key("ret")
-        time.sleep(.3)
-        assert b"AIS64 program executed: Hello from AOS!" in serial.read_bytes(), \
-            "native 64-bit AIS demo did not run"
+        time.sleep(.6)
+        assert b"AOS ADisk shown" in serial.read_bytes(), "ADisk did not open"
+        m.screenshot(str(OUT / "adisk-preview.png"))
         m.key("left")
-        m.key("left")                       # Programs -> Terminal -> Write
+        m.key("left")                       # ADisk -> Terminal -> Write
         m.key("ret")
         m.key("home")                       # Insert in front of the saved text.
         m.type("abc")
@@ -160,32 +155,6 @@ def main():
             "AOS Write did not save its document"
         m.screenshot(str(OUT / "write-preview.png"))
         m.key("esc")
-        for _ in range(3):
-            m.key("right")                  # Files -> Write -> Terminal -> Programs
-        m.key("ret")
-        time.sleep(.5)
-        m.key("down")
-        m.key("down")                       # HELLO, FAULT64, SPIN64
-        time.sleep(.3)
-        m.key("ret")
-        deadline = time.time() + 15
-        while (b"AIS64 program load failed or faulted" not in serial.read_bytes()
-               and time.time() < deadline):
-            time.sleep(.2)
-        assert b"AIS64 launching: SPIN64  AIS" in serial.read_bytes(), \
-            "test did not launch the spinning app"
-        assert b"AIS64 program load failed or faulted" in serial.read_bytes(), \
-            "ring-3 time limit did not return to desktop"
-        m.key("up")
-        m.key("ret")
-        time.sleep(.3)
-        assert serial.read_bytes().count(b"AIS64 program load failed or faulted") >= 2, \
-            "ring-3 invalid-instruction fault did not return to desktop"
-        m.key("up")
-        m.key("ret")
-        time.sleep(.3)
-        assert serial.read_bytes().count(b"AIS64 program executed: Hello from AOS!") >= 2, \
-            "kernel did not remain usable after app fault"
         m.screenshot(str(OUT / "terminal-preview.png"))
         screenshot = OUT / "kernel-preview.png"
         m.screenshot(str(screenshot))
@@ -231,7 +200,7 @@ def main():
         installed.seek(DATA_PARTITION_START * 512)
         assert installed.read(len(saved_volume)) == saved_volume, \
             "reinstalling the EFI bootloader erased AOS files"
-    print(f"[PASS] AOS UEFI, graphics, mouse, FAT12, Write and protected AIS64 apps at {width}x{height}")
+    print(f"[PASS] AOS UEFI, graphics, mouse, FAT12, Write and ADisk at {width}x{height}")
 
 
 if __name__ == "__main__":

@@ -485,9 +485,19 @@ fn draw_start_emblem_small(info: &BootInfo, x: usize, y: usize) {
     draw_text(info, x + 5, y + 1, "A", 1, [80, 170, 255]);
 }
 
-/// Writes the disk. `progress` repaints after each step/percent change.
+/// Writes the disk. `progress` repaints after each step/percent change. This
+/// is the only code that may write the internal disk while running from
+/// installation media.
 pub(crate) fn install(info: &BootInfo, setup: &mut Setup,
                       progress: &mut dyn FnMut(&Setup)) -> bool {
+    set_setup_writing(true);
+    let installed = install_disk(info, setup, progress);
+    set_setup_writing(false);
+    installed
+}
+
+fn install_disk(info: &BootInfo, setup: &mut Setup,
+                progress: &mut dyn FnMut(&Setup)) -> bool {
     let image = unsafe { core::slice::from_raw_parts(info.loader_image, info.loader_image_size) };
     let clusters = image.len().div_ceil(512 * CLUSTER_SECTORS as usize) as u32;
     let mut last = (usize::MAX, u32::MAX);

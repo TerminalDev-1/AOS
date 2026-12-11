@@ -1,5 +1,8 @@
 //! Minimal ring-3 AIS64 execution boundary. The desktop still runs in ring 0.
 
+// The ring-3 runtime stays for the redesigned program system; nothing launches it yet.
+#![allow(dead_code)]
+
 use super::{FrameAllocator, IdtEntry, IdtPointer, TICKS};
 use core::arch::{asm, global_asm};
 use core::ptr::{copy_nonoverlapping, write_bytes};

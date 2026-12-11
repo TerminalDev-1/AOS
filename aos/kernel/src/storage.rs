@@ -154,8 +154,10 @@ pub(crate) struct FileEntry {
     pub(crate) size: u32,
 }
 
+#[allow(dead_code)] // for the redesigned program runtime
 pub(crate) const AIS64_MAGIC: &[u8; 8] = b"AIS64\0\x01\0";
 
+#[allow(dead_code)] // for the redesigned program runtime
 pub(crate) fn run_ais64(root: RootInfo, file: FileEntry, runtime: Option<&mut user::Runtime>,
              output: &mut [u8; 256]) -> Option<usize> {
     if file.size < 17 || file.size > 4096 { return None; }
@@ -198,7 +200,24 @@ pub(crate) fn ata_read_sector_raw(lba: u32, buffer: &mut [u8; 512]) -> bool {
     if ahci::active() { ahci::read_sector(lba, buffer) } else { ide_read_sector(lba, buffer) }
 }
 
+static DISK_LOCKED: AtomicBool = AtomicBool::new(false);
+static SETUP_WRITING: AtomicBool = AtomicBool::new(false);
+
+/// Started from installation media: from now on the internal disk can only be
+/// written by Setup (see `set_setup_writing`).
+pub(crate) fn lock_disk_writes() {
+    DISK_LOCKED.store(true, Ordering::Relaxed);
+}
+
+/// Setup turns this on for the duration of an install.
+pub(crate) fn set_setup_writing(on: bool) {
+    SETUP_WRITING.store(on, Ordering::Relaxed);
+}
+
 pub(crate) fn ata_write_sector_raw(lba: u32, buffer: &[u8; 512]) -> bool {
+    if DISK_LOCKED.load(Ordering::Relaxed) && !SETUP_WRITING.load(Ordering::Relaxed) {
+        return false;
+    }
     if ahci::active() { ahci::write_sector(lba, buffer) } else { ide_write_sector(lba, buffer) }
 }
 
@@ -280,6 +299,11 @@ fn ide_write_sector(lba: u32, buffer: &[u8; 512]) -> bool {
 
 pub(crate) fn read_root_info() -> Option<RootInfo> {
     parse_volume(&|lba, buffer| ata_read_sector(lba, buffer), SOURCE_RUNNING)
+}
+
+/// The AOS data volume on the disk itself, read without mounting it.
+pub(crate) fn read_disk_info() -> Option<RootInfo> {
+    parse_volume(&|lba, buffer| ata_read_sector_raw(lba, buffer), SOURCE_DISK)
 }
 
 /// The pristine seed image (after `set_seed`), which Setup copies from.
@@ -417,29 +441,6 @@ pub(crate) fn find_file(root: RootInfo, name: &[u8; 11]) -> Option<FileEntry> {
         if &file.name == name { return Some(file); }
     }
     None
-}
-
-pub(crate) fn native_program_at(root: RootInfo, wanted: usize) -> Option<FileEntry> {
-    let mut found = 0usize;
-    for index in 0..root.entries {
-        let file = file_at(root, index)?;
-        if &file.name[8..11] != b"AIS" || file.size < 17 || file.size > 4096 {
-            continue;
-        }
-        let mut header = [0u8; 8];
-        if read_file(root, file, &mut header) != 8 || &header != AIS64_MAGIC {
-            continue;
-        }
-        if found == wanted { return Some(file); }
-        found += 1;
-    }
-    None
-}
-
-pub(crate) fn native_program_count(root: RootInfo) -> usize {
-    let mut count = 0;
-    while native_program_at(root, count).is_some() { count += 1; }
-    count
 }
 
 pub(crate) fn fat_next(root: RootInfo, cluster: u16) -> Option<u16> {

@@ -159,7 +159,7 @@ NVMe drives are not supported yet: Setup reports "We couldn't find any drives".
 
 ## Desktop
 
-The taskbar is centred: Start, then Files, Write, Terminal, Programs and System
+The taskbar is centred: Start, then Files, Write, Terminal, ADisk and System
 Health; Start opens centred above it. Start has the only search box; type as soon as it opens (a caret
 blinks in the box). Drag a window by its title bar to move it; it stays on
 screen between the top bar and the taskbar.
@@ -220,11 +220,15 @@ with electric blue lightning and a matching emblem in the menu header.
 
 Use Left/Right to select a taskbar app and Enter to open it. Clicking its
 active taskbar button minimizes the window; clicking again restores it.
-Files and Programs
-use Up/Down. Esc returns to Files. Files can browse the FAT12 root and the
+Files uses Up/Down. Esc returns to Files. Files can browse the FAT12 root and the
 example `DOCS` folder. Terminal currently supports `help`, `dir`, `type NAME`,
-`ver` and `mem`. See [AIS programming](docs/AIS-PROGRAMMING.md) for the native
-program format.
+`ver` and `mem`. ADisk lists the disk, its partitions, the unallocated space
+and the AOS volume's used and free space (it only reads the partition table).
+
+The install media (USB stick or disc) is install-only: it always runs live
+from RAM, even when the computer's disk already holds AOS, and the kernel
+refuses raw disk writes until AOS Setup runs. The disk changes only when you
+open Install AOS and finish Setup.
 
 Window title bars have minimize, maximize/restore and close buttons at the
 right. Maximize fills the workspace between the AOS header and taskbar. Minimize

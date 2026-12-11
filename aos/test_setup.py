@@ -3,6 +3,7 @@ Setup from Start, walk through the Windows-style installer, boot the
 installed disk on its own through the OOBE and the sign-in screen, then
 update it with AOS Update, including the boot loader."""
 
+import hashlib
 import os
 import shutil
 import struct
@@ -144,6 +145,26 @@ def main():
     docs = {name: (c, z) for name, a, c, z in entries(cluster_data(root["DOCS       "][1], 512))}
     assert "GUIDE   TXT" in docs, f"the DOCS folder was not copied: {sorted(docs)}"
 
+    # The install media never touches an installed disk: booting it with AOS
+    # already on the disk stays a live session and leaves the disk untouched.
+    def disk_digest():
+        with open(disk, "rb") as image:
+            return hashlib.sha256(image.read(160 * 2**20)).hexdigest()
+
+    before = disk_digest()
+    serial.unlink(missing_ok=True)
+    with Machine(None, mem=256, cpu="qemu64", boot="d", snapshot=False,
+                 hda=str(disk), extra=extra) as guarded:
+        wait_log(b"Framebuffer painted by kernel", timeout=60)
+        guarded.key("meta_l")
+        wait_log(b"AOS Start menu opened")
+        time.sleep(2)
+        log = serial.read_bytes()
+        assert b"AOS started from installation media" in log, "the loader did not flag the media"
+        assert b"AOS data volume found in RAM" in log and b"data volume found on SATA" not in log, \
+            "install media mounted the installed disk instead of staying live"
+    assert disk_digest() == before, "install media wrote to the installed disk"
+
     # A newer release for AOS Update: this kernel and loader, marked 9999.
     kernel = (OUT / "kernel.elf").read_bytes()
     old = kernel[kernel.index(b"AOS-KERNEL-VERSION:") + 19:][:len(NEW_VERSION)]
@@ -170,7 +191,7 @@ def main():
     with machine() as m:
         wait_log(b"Framebuffer painted by kernel", timeout=60)
         log = serial.read_bytes()
-        assert b"AOS FAT12 volume found on SATA (AHCI)" in log, \
+        assert b"AOS data volume found on SATA (AHCI)" in log, \
             "installed disk did not boot its data volume over AHCI"
         assert b"AOS using writable RAM disk" not in log
         wait_log(b"AOS OOBE started")
@@ -265,7 +286,8 @@ def main():
         # System Health and Files on the installed disk show the big volume.
         for opened, (query, label, shot) in enumerate((
                 (b"health", b"System Health", "installed-health-preview.png"),
-                (b"files", b"Files", "installed-files-preview.png"))):
+                (b"files", b"Files", "installed-files-preview.png"),
+                (b"adisk", b"ADisk", "installed-adisk-preview.png"))):
             m.key("meta_l")
             wait_log(b"AOS Start menu opened", 2 + opened)
             m.type(query.decode())
@@ -276,7 +298,7 @@ def main():
         # Update the installed system normally: kernel, restart, then the
         # new kernel finishes the update by installing the new boot loader.
         m.key("meta_l")
-        wait_log(b"AOS Start menu opened", 4)
+        wait_log(b"AOS Start menu opened", 5)
         m.type("update")
         m.key("ret")
         wait_log(b"AOS Start launched: Update")

@@ -7,6 +7,7 @@ use core::ptr::{copy_nonoverlapping, read_unaligned, write_bytes, write_volatile
 use core::sync::atomic::{AtomicBool, AtomicIsize, AtomicU8, AtomicU64, AtomicUsize, Ordering};
 
 mod gfx;
+mod adisk;
 mod ahci;
 mod drivers;
 mod esp;
@@ -87,7 +88,7 @@ static START_POWER_OPEN: AtomicBool = AtomicBool::new(false);
 const START_BACKING_SIDE: usize = 640;
 static START_BACKING_VALID: AtomicBool = AtomicBool::new(false);
 const WINDOW_BUTTON_WIDTH: usize = 46;
-// Taskbar: Files, Write, Terminal, Programs and System Health.
+// Taskbar: Files, Write, Terminal, ADisk and System Health.
 const TASKBAR_APPS: [usize; 5] = [0, 7, 3, 5, 2];
 
 fn taskbar_slot_of(app: usize) -> Option<usize> {
@@ -584,7 +585,7 @@ pub extern "sysv64" fn kernel_main(info_ptr: *const BootInfo) -> ! {
         }
         serial_write(b"PIT timer ticks confirmed\r\n");
     }
-    let mut user_runtime = match (page_tables, interrupt_table) {
+    let user_runtime = match (page_tables, interrupt_table) {
         (Some(pml4), Some(idt)) => user::Runtime::install(&mut frames, pml4, idt),
         _ => None,
     };
@@ -599,7 +600,15 @@ pub extern "sysv64" fn kernel_main(info_ptr: *const BootInfo) -> ! {
     let ahci_pages = (frames.allocate().unwrap_or(0), frames.allocate().unwrap_or(0));
     ahci::enable(ahci_pages.0, ahci_pages.1);
     let mut probe = [0u8; 512];
-    if !ata_read_sector_raw(0, &mut probe) && info.ramdisk_size >= 512 {
+    if info.install_media != 0 && info.ramdisk_size >= 512 {
+        // Started from a USB stick or disc: a live session from RAM. The
+        // internal disk, even one with AOS on it, is left alone until the
+        // user runs Install AOS.
+        USE_RAM_DISK.store(true, Ordering::Relaxed);
+        lock_disk_writes();
+        serial_write(b"AOS started from installation media: the internal disk is left alone\r\n");
+        serial_write(b"AOS using writable RAM disk from boot media\r\n");
+    } else if !ata_read_sector_raw(0, &mut probe) && info.ramdisk_size >= 512 {
         USE_RAM_DISK.store(true, Ordering::Relaxed);
         serial_write(b"AOS using writable RAM disk from boot media\r\n");
     }
@@ -621,13 +630,13 @@ pub extern "sysv64" fn kernel_main(info_ptr: *const BootInfo) -> ! {
     });
     if disk.is_some() {
         if USE_RAM_DISK.load(Ordering::Relaxed) {
-            serial_write(b"AOS FAT12 volume found in RAM\r\n");
+            serial_write(b"AOS data volume found in RAM\r\n");
         } else {
-            serial_write(if ahci::active() { b"AOS FAT12 volume found on SATA (AHCI)\r\n" }
-                         else { b"AOS FAT12 volume found on IDE\r\n" });
+            serial_write(if ahci::active() { b"AOS data volume found on SATA (AHCI)\r\n" }
+                         else { b"AOS data volume found on IDE\r\n" });
         }
     } else {
-        serial_write(b"AOS FAT12 volume unavailable\r\n");
+        serial_write(b"AOS data volume unavailable\r\n");
     }
 
     if compositor_init(&mut frames, info) {
@@ -658,7 +667,6 @@ pub extern "sysv64" fn kernel_main(info_ptr: *const BootInfo) -> ! {
     let mut current_directory = 0u16;
     let mut directory_stack = [0u16; 8];
     let mut directory_depth = 0usize;
-    let mut program_selection = 0usize;
     let mut opened_file: Option<FileEntry> = None;
     let mut file_buffer = [0u8; 4096];
     let mut write_buffer = [0u8; 4096];
@@ -676,7 +684,6 @@ pub extern "sysv64" fn kernel_main(info_ptr: *const BootInfo) -> ! {
                  b" x86_64 UEFI  -  Type 'help' or 'neofetch'\n"] {
         terminal_append(&mut terminal_output, &mut terminal_output_length, part);
     }
-    let mut program_output = [0u8; 256];
     let mut ctrl = false;
     let mut shift = false;
     let mut window_drag: Option<(isize, isize)> = None;
@@ -737,7 +744,7 @@ pub extern "sysv64" fn kernel_main(info_ptr: *const BootInfo) -> ! {
                         &file_buffer[..(file.size as usize).min(file_buffer.len())]);
                 },
                 7 => write::render(info, &write_buffer[..write_length], write_cursor, write_modified),
-                5 => render_program_list(info, disk, program_selection),
+                5 => adisk::render(info),
                 3 => render_terminal(info, &terminal_output[..terminal_output_length],
                                      &terminal_line[..terminal_length]),
                 8 => update::render(info, &aos_update, info.kernel_source),
@@ -1452,15 +1459,6 @@ pub extern "sysv64" fn kernel_main(info_ptr: *const BootInfo) -> ! {
                         file_selection = (file_selection + 1).min(count.saturating_sub(1));
                         render_file_listing(info, disk, file_selection, current_directory);
                     }
-                    0x48 if active == 5 => {
-                        program_selection = program_selection.saturating_sub(1);
-                        render_program_list(info, disk, program_selection);
-                    }
-                    0x50 if active == 5 => {
-                        program_selection = (program_selection + 1).min(
-                            disk.map_or(0, |root| native_program_count(root).saturating_sub(1)));
-                        render_program_list(info, disk, program_selection);
-                    }
                     0x1c => {
                         if selected != active {
                             active = selected;
@@ -1469,7 +1467,7 @@ pub extern "sysv64" fn kernel_main(info_ptr: *const BootInfo) -> ! {
                             if active == 7 {
                                 write::render(info, &write_buffer[..write_length], write_cursor, write_modified);
                             } else if active == 5 {
-                                render_program_list(info, disk, program_selection);
+                                adisk::render(info);
                             } else if active == 3 {
                                 render_terminal(info, &terminal_output[..terminal_output_length],
                                                 &terminal_line[..terminal_length]);
@@ -1506,23 +1504,6 @@ pub extern "sysv64" fn kernel_main(info_ptr: *const BootInfo) -> ! {
                             mouse.erase(info);
                             update_action!();
                             mouse.draw(info);
-                        } else if active == 5 {
-                            let result = disk.and_then(|root| native_program_at(root, program_selection)
-                                .and_then(|file| {
-                                    serial_write(b"AIS64 launching: ");
-                                    serial_write(&file.name);
-                                    serial_write(b"\r\n");
-                                    run_ais64(root, file, user_runtime.as_mut(),
-                                              &mut program_output)
-                                }));
-                            if let Some(length) = result {
-                                render_program_output(info, &program_output[..length]);
-                                serial_write(b"AIS64 program executed: ");
-                                serial_write(&program_output[..length]);
-                                serial_write(b"\r\n");
-                            } else {
-                                serial_write(b"AIS64 program load failed or faulted\r\n");
-                            }
                         }
                     }
                     0x01 => {
@@ -1769,7 +1750,7 @@ fn install_timer(frames: &mut FrameAllocator<'_>) -> Option<u64> {
 
 /// Apps 1 (Notes, replaced by Write) and 4 (the Store) have been removed;
 /// their slots stay empty so the other app ids keep their numbers.
-const LABELS: [&str; 10] = ["Files", "", "System Health", "Terminal", "", "Programs", "Power",
+const LABELS: [&str; 10] = ["Files", "", "System Health", "Terminal", "", "ADisk", "Power",
                             "Write", "Update", "Install AOS"];
 const APP_COLOURS: [[u8; 3]; 10] = [
     [71, 148, 244], [245, 178, 75], [105, 145, 218], [38, 53, 86],
@@ -1979,8 +1960,7 @@ fn render_window(info: &BootInfo, active: usize, disk: Option<RootInfo>,
         draw_text(info, cx + 48, cy + 92, "Cancel", 2, [49, 66, 98]);
         draw_text(info, cx + 56, cy + 122, "Esc key", 1, [96, 112, 142]);
     } else if active == 5 {
-        draw_text(info, x + 32, y + 88, "NATIVE 64-BIT PROGRAMS", 2, [28, 52, 105]);
-        draw_text(info, x + 32, y + 132, "Up/Down: select   Enter: run", 2, [49, 68, 105]);
+        adisk::render(info);
     } else if active == 7 {
         draw_text(info, x + 32, y + 88, "DOCUMENT.TXT", 2, [28, 52, 105]);
     } else {
@@ -1990,34 +1970,6 @@ fn render_window(info: &BootInfo, active: usize, disk: Option<RootInfo>,
     }
     render_taskbar(info, active);
     render_top_bar(info);
-}
-
-fn render_program_list(info: &BootInfo, disk: Option<RootInfo>, selected: usize) {
-    let (x, y, width, _) = window_rect(info);
-    fill_rect(info, x + 16, y + 168, width - 32, 210, [245, 248, 255]);
-    let Some(root) = disk else { return };
-    for index in 0..8 {
-        let Some(file) = native_program_at(root, index) else { break };
-        if index == selected {
-            fill_rect(info, x + 26, y + 174 + index * 24, width - 52, 22,
-                      [215, 232, 253]);
-        }
-        let mut filename = [0u8; 12];
-        filename[..8].copy_from_slice(&file.name[..8]);
-        filename[8] = b'.';
-        filename[9..12].copy_from_slice(&file.name[8..11]);
-        if let Ok(name) = core::str::from_utf8(&filename) {
-            draw_text(info, x + 40, y + 178 + index * 24, name, 2, [37, 56, 98]);
-        }
-    }
-}
-
-fn render_program_output(info: &BootInfo, output: &[u8]) {
-    let (x, y, width, _) = window_rect(info);
-    fill_rect(info, x + 16, y + 176, width - 32, 100, [231, 240, 255]);
-    if let Ok(text) = core::str::from_utf8(output) {
-        draw_text(info, x + 32, y + 196, text, 2, [24, 48, 100]);
-    }
 }
 
 fn draw_file_list(info: &BootInfo, x: usize, y: usize, width: usize, height: usize,
@@ -2832,13 +2784,11 @@ fn draw_app_symbol(info: &BootInfo, app: usize, x: usize, y: usize,
             draw_text(info, x + 12, y + 10, ">", 2, WHITE);
             rounded_rect(info, x + 26, y + 30, 10, 2, 1, WHITE, 255);
         }
-        5 => { // Programs: app grid
-            for row in 0..2 {
-                for col in 0..2 {
-                    rounded_rect(info, x + 10 + col * 17, y + 10 + row * 17,
-                                 12, 12, 3, WHITE, 255);
-                }
-            }
+        5 => { // ADisk: a disk split into partitions
+            rounded_rect(info, x + 7, y + 14, 34, 22, 5, WHITE, 255);
+            fill_rect(info, x + 21, y + 14, 2, 22, background);
+            fill_rect(info, x + 31, y + 14, 2, 22, background);
+            rounded_rect(info, x + 11, y + 29, 5, 3, 1, background, 255);
         }
         6 => { // Power: broken ring and switch
             circle(info, x + 24, y + 25, 13, WHITE, 255);
