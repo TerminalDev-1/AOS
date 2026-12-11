@@ -40,15 +40,3 @@ def render(name, size, cell_width, cell_height, baseline):
 if __name__ == "__main__":
     render("inter-small", 13, 16, 18, 14)
     render("inter-large", 20, 24, 28, 22)
-    font = ImageFont.truetype(FONT, 512)
-    try:
-        font.set_variation_by_axes([14, 600])
-    except (AttributeError, OSError, ValueError):
-        pass
-    left, top, right, bottom = font.getbbox("AOS")
-    logo = Image.new("L", (right - left + 4, bottom - top + 4))
-    ImageDraw.Draw(logo).text((2 - left, 2 - top), "AOS", font=font, fill=255)
-    (ASSETS / "boot-logo.bin").write_bytes(struct.pack("<HH", *logo.size) + logo.tobytes())
-    preview = Image.new("RGB", logo.size, (13, 18, 30))
-    preview.paste((235, 52, 65), mask=logo)
-    preview.save(ASSETS / "boot-logo-preview.png")

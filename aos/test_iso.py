@@ -22,38 +22,27 @@ def digest(path):
     return checksum.digest()
 
 
-def neon_logo(image):
-    """True for a wide, many-hued (not just red) logo with a spinner below it."""
+def boot_screen(image):
+    """True for the boot screen: a white A with a blue bolt on a near-black
+    screen, and white spinner dots below it (no rainbow)."""
     w, h = image.size
     small = image.resize((w // 4, h // 4))
-    hues = set()
-    red = 0
-    points = []
-    for index, (r, g, b) in enumerate(small.get_flattened_data()):
-        top, low = max(r, g, b), min(r, g, b)
-        if top < 150 or top - low < 110:
-            continue
-        x, y = index % small.width, index // small.width
-        points.append((x, y))
-        hue = colorsys_hue(r, g, b)
-        hues.add(int(hue * 6) % 6)
-        red += hue < 1 / 12 or hue > 11 / 12
-    if len(points) < 200 or len(hues) < 5 or red > len(points) * .4:
+    pixels = list(small.get_flattened_data())
+    dark = sum(1 for r, g, b in pixels if max(r, g, b) < 40)
+    if dark < len(pixels) * .8:
         return False
-    xs = [x for x, _ in points]
-    ys = [y for _, y in points]
-    if max(xs) - min(xs) < small.width * .45:
+    blue = [(i % small.width, i // small.width) for i, (r, g, b) in enumerate(pixels)
+            if r < 90 and g > 110 and b > 220]
+    white = [(i % small.width, i // small.width) for i, (r, g, b) in enumerate(pixels)
+             if min(r, g, b) > 225]
+    if len(blue) < 30 or len(white) < 100:
         return False
-    # The spinner: bright dots centred under the logo (ignore the centre
-    # column, where the spinner itself sits, when finding the logo's bottom).
-    bottom = max(y for x, y in points if abs(x - small.width // 2) > 20) * 4
-    below = image.crop((w // 2 - 60, bottom + 16, w // 2 + 60, min(h, bottom + 240)))
-    return any(max(pixel) > 150 for pixel in below.get_flattened_data())
-
-
-def colorsys_hue(r, g, b):
-    import colorsys
-    return colorsys.rgb_to_hsv(r / 255, g / 255, b / 255)[0]
+    cx = small.width // 2
+    if any(abs(x - cx) > small.width // 8 for x, _ in blue):
+        return False
+    # The spinner: white dots below the emblem, centred.
+    bottom = max(y for _, y in blue)
+    return sum(1 for x, y in white if y > bottom + 2 and abs(x - cx) < 20) >= 6
 
 
 def main():
@@ -81,13 +70,13 @@ def main():
                 break
             machine.screenshot(str(OUT / "boot-candidate.png"))
             with Image.open(OUT / "boot-candidate.png") as candidate:
-                if neon_logo(candidate.convert("RGB")):
+                if boot_screen(candidate.convert("RGB")):
                     candidate.save(OUT / "boot-preview.png")
                     boot_logo_seen = True
             time.sleep(.2)
         else:
             raise AssertionError("AOS ISO did not boot through UEFI")
-        assert boot_logo_seen, "boot screen did not show the neon rainbow AOS logo and spinner"
+        assert boot_logo_seen, "boot screen did not show the AOS emblem and white spinner"
         assert b"AOS using writable RAM disk from boot media" in serial.read_bytes(), \
             "ISO boot did not select RAM-backed data"
         assert b"AOS data volume found in RAM" in serial.read_bytes(), \
@@ -137,11 +126,15 @@ def main():
         move(width // 2 + 80, height // 2)
         time.sleep(.2)
         machine.screenshot(str(OUT / "iso-cursor-moved.png"))
-        with Image.open(OUT / "iso-cursor-moved.png") as moved:
-            background = moved.getpixel((width // 2 - 20, height // 2 + 40))
-            old_cursor = moved.crop((width // 2, height // 2,
-                                     width // 2 + 24, height // 2 + 30))
-            assert old_cursor.tobytes() == bytes(background) * (24 * 30), \
+        # The wallpaper is not flat, so look for ghosts by comparing the spot
+        # the cursor left with the same spot once the cursor is far away.
+        spot = (width // 2, height // 2, width // 2 + 24, height // 2 + 30)
+        move(width - 40, 80)
+        time.sleep(.2)
+        machine.screenshot(str(OUT / "iso-cursor-far.png"))
+        with Image.open(OUT / "iso-cursor-moved.png") as moved, \
+             Image.open(OUT / "iso-cursor-far.png") as far:
+            assert moved.crop(spot).tobytes() == far.crop(spot).tobytes(), \
                 "moving the mouse left ghost pixels behind"
         machine.key("right")
         time.sleep(.8)
@@ -322,7 +315,7 @@ def main():
         assert serial.read_bytes().count(b"Framebuffer painted by kernel") >= 2, \
             "Restart did not reboot cleanly back to the AOS desktop"
     assert digest(iso) == before, "running the live system modified its ISO"
-    print(f"[PASS] AOS ISO boot, neon rainbow splash with spinner, Start search/pins/power, taskbar, windows, cursor and saves: {iso}")
+    print(f"[PASS] AOS ISO boot, AOS emblem splash with white spinner, Start search/pins/power, taskbar, windows, cursor and saves: {iso}")
 
 
 if __name__ == "__main__":

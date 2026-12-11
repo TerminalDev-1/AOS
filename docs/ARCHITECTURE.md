@@ -22,9 +22,10 @@ and `update.rs` is AOS Update.
 
 Before anything else the loader reads the optional `fw_cfg` file
 `opt/aos/resolution` and switches GOP to that mode when the firmware offers
-it. The loader plays the boot animation through GOP blits: a box-blurred copy of
-the logo mask gives the neon glow, a diagonal rainbow band gives the two
-glisten sweeps, and a five-dot spinner eases round a ring underneath. It then
+it. The loader plays the boot animation through GOP blits: the AOS emblem, drawn
+from the polygons in `boot-protocol/src/emblem.rs` (shared with the kernel's
+full-screen OOBE screens), fades in on black and a five-dot white spinner
+eases round a ring underneath. It then
 looks on every FAT volume the firmware mounts for a test update,
 `\TESTKERN.ELF`, which it boots once whatever its build (the kernel deletes it
 after booting), and otherwise for `\KERNEL.ELF`, which it boots instead of its

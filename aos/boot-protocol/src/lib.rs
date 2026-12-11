@@ -1,5 +1,7 @@
 #![no_std]
 
+pub mod emblem;
+
 pub const BOOT_INFO_VERSION: u32 = 4;
 
 #[repr(C)]

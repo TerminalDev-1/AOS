@@ -58,6 +58,9 @@ def main():
             "kernel did not read the existing AOS filesystem"
         assert b"PS/2 mouse enabled" in serial.read_bytes(), \
             "kernel did not enable mouse input"
+        # The desktop starts empty: Enter opens the selected app, Files.
+        m.key("ret")
+        time.sleep(.6)
         m.screenshot(str(OUT / "files-preview.png"))
         m.qmp("input-send-event", events=[{"type": "rel", "data": {
             "axis": "x", "value": 200}}])

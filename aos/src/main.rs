@@ -15,7 +15,6 @@ use uefi::{Status, boot};
 const KERNEL: &[u8] = include_bytes!("../out/kernel.elf");
 const SEED: &[u8] = include_bytes!("../out/seed.img");
 const PAGE: usize = 4096;
-const BOOT_LOGO: &[u8] = include_bytes!("../kernel/assets/boot-logo.bin");
 
 fn sin_f32(x: f32) -> f32 {
     // Range-reduce to [-pi, pi], then a 7th-order odd polynomial.
@@ -29,23 +28,6 @@ fn sin_f32(x: f32) -> f32 {
     y * (1.0 - y2 / 6.0 * (1.0 - y2 / 20.0 * (1.0 - y2 / 42.0)))
 }
 
-/// Hue 0..1536 around the colour wheel to a fully saturated neon colour.
-fn rainbow(hue: i32) -> (u32, u32, u32) {
-    let h = hue.rem_euclid(1536) as u32;
-    let f = h % 256;
-    // Every channel runs between 40 and 255, so the wheel has no seams.
-    let up = 40 + f * 215 / 255;
-    let down = 255 - f * 215 / 255;
-    match h / 256 {
-        0 => (255, up, 40),
-        1 => (down, 255, 40),
-        2 => (40, 255, up),
-        3 => (40, down, 255),
-        4 => (up, 40, 255),
-        _ => (255, 40, down),
-    }
-}
-
 fn smooth(t: i32, len: i32) -> u32 {
     // Smoothstep 0..=255 for t in 0..len.
     if t <= 0 { return 0; }
@@ -54,158 +36,62 @@ fn smooth(t: i32, len: i32) -> u32 {
     ((x * x * (3 * 1024 - 2 * x)) * 255 / (1024 * 1024 * 1024)) as u32
 }
 
-fn box_blur(src: &[u16], dst: &mut [u16], w: usize, h: usize, r: usize, horizontal: bool) {
-    let (outer, inner) = if horizontal { (h, w) } else { (w, h) };
-    let at = |o: usize, i: usize| if horizontal { o * w + i } else { i * w + o };
-    let span = (2 * r + 1) as u32;
-    for o in 0..outer {
-        let mut sum = 0u32;
-        for i in 0..=r.min(inner - 1) { sum += src[at(o, i)] as u32; }
-        for i in 0..inner {
-            dst[at(o, i)] = (sum / span) as u16;
-            if i + r + 1 < inner { sum += src[at(o, i + r + 1)] as u32; }
-            if i >= r { sum -= src[at(o, i - r)] as u32; }
-        }
-    }
-}
-
-/// AOS boot animation: a silver logo glistens with two rainbow sweeps,
-/// then melts into a drifting neon rainbow with a soft glow. A Windows-style
-/// ring of orbiting dots spins underneath the whole time.
+/// AOS boot screen: the AOS emblem fades in on black and a ring of five white
+/// dots chases round underneath it, slow at the bottom and fast over the top.
 fn render_boot_logo(graphics: &mut GraphicsOutput, width: usize, height: usize) {
-    const BG: (u32, u32, u32) = (7, 9, 18);
-    const GLOW: usize = 30;
+    const BG: (u32, u32, u32) = (7, 9, 14);
     let bg = BltPixel::new(BG.0 as u8, BG.1 as u8, BG.2 as u8);
     let _ = graphics.blt(BltOp::VideoFill { color: bg, dest: (0, 0), dims: (width, height) });
 
-    let logo_width = u16::from_le_bytes([BOOT_LOGO[0], BOOT_LOGO[1]]) as usize;
-    let logo_height = u16::from_le_bytes([BOOT_LOGO[2], BOOT_LOGO[3]]) as usize;
-    let display_width = (width * 3 / 5)
-        .min(height * 2 * logo_width / (5 * logo_height))
-        .max(2);
-    let display_height = (display_width * logo_height / logo_width).max(2);
-
-    // Canvas = logo plus room for its glow.
-    let cw = (display_width + 2 * GLOW).min(width);
-    let ch = (display_height + 2 * GLOW).min(height);
-    let cx0 = (width - cw) / 2;
-    let cy0 = (height.saturating_sub(ch)) / 2 - (height / 14).min((height - ch) / 2);
-    let mut alpha = vec![0u8; cw * ch];
-    for y in 0..display_height {
-        let sy = y * (logo_height - 1) * 256 / (display_height - 1);
-        let (y0, fy) = (sy / 256, (sy % 256) as u32);
-        let y1 = (y0 + 1).min(logo_height - 1);
-        for x in 0..display_width {
-            let sx = x * (logo_width - 1) * 256 / (display_width - 1);
-            let (x0, fx) = (sx / 256, (sx % 256) as u32);
-            let x1 = (x0 + 1).min(logo_width - 1);
-            let a = |px: usize, py: usize| BOOT_LOGO[4 + py * logo_width + px] as u32;
-            let v = ((a(x0, y0) * (256 - fx) + a(x1, y0) * fx) * (256 - fy)
-                + (a(x0, y1) * (256 - fx) + a(x1, y1) * fx) * fy) / 65536;
-            let (cx, cy) = (x + GLOW, y + GLOW);
-            if cx < cw && cy < ch { alpha[cy * cw + cx] = v.min(255) as u8; }
+    // The emblem, composited once at full strength: a white A, blue bolt.
+    let scale = (height / 200).max(2);
+    let size = boot_protocol::emblem::UNITS * scale;
+    let sp = 96usize;
+    let top = height.saturating_sub(size + 40 + sp) / 2;
+    let (ex, ey) = (width.saturating_sub(size) / 2, top);
+    let mut full = vec![(0u32, 0u32, 0u32); size * size];
+    let layers = [[244u32, 247, 255], [47, 145, 255], [25, 133, 255], [62, 184, 255]];
+    for row in 0..size {
+        for col in 0..size {
+            let ink = boot_protocol::emblem::ink(col, row, scale);
+            let (mut r, mut g, mut b) = BG;
+            for (alpha, colour) in ink.into_iter().zip(layers) {
+                let a = alpha as u32;
+                if a == 0 { continue; }
+                r = (r * (255 - a) + colour[0] * a) / 255;
+                g = (g * (255 - a) + colour[1] * a) / 255;
+                b = (b * (255 - a) + colour[2] * a) / 255;
+            }
+            full[row * size + col] = (r, g, b);
         }
     }
-    // Glow = the logo mask blurred three times (close to a Gaussian).
-    let mut glow_a: alloc::vec::Vec<u16> = alpha.iter().map(|&v| v as u16).collect();
-    let mut tmp = vec![0u16; cw * ch];
-    for _ in 0..3 {
-        box_blur(&glow_a, &mut tmp, cw, ch, 9, true);
-        box_blur(&tmp, &mut glow_a, cw, ch, 9, false);
-    }
-    let glow: alloc::vec::Vec<u8> = glow_a.iter().map(|&v| v.min(255) as u8).collect();
-    drop(glow_a);
-    drop(tmp);
-
-    // Spinner canvas under the logo.
-    let sp = 96usize;
-    let spx = (width - sp) / 2;
-    let spy = (cy0 + ch + (height / 20)).min(height.saturating_sub(sp + 8));
-    let mut frame = vec![bg; cw * ch];
+    let mut frame = vec![bg; size * size];
     let mut spin = vec![bg; sp * sp];
+    let (spx, spy) = (width.saturating_sub(sp) / 2, ey + size + 40);
 
-    const FADE_IN: i32 = 10;
-    const SWEEP: i32 = 22;
-    const MORPH: i32 = 20;
-    const HOLD: i32 = 34;
-    let sweep1 = FADE_IN;
-    let sweep2 = sweep1 + SWEEP;
-    let morph = sweep2 + SWEEP;
-    let total = morph + MORPH + HOLD;
-    let band = 150i32;
-    let diag_len = (cw + ch / 2) as i32;
-
-    for f in 0..total {
+    const FADE_IN: i32 = 16;
+    const TOTAL: i32 = 90;
+    for f in 0..TOTAL {
         let fade = smooth(f + 1, FADE_IN);
-        let neon = smooth(f - morph, MORPH);
-        let drift = f * 22;
-        let sweep_pos = if f >= sweep1 && f < morph {
-            let t = (f - sweep1) % SWEEP;
-            -band + (diag_len + 2 * band) * t / (SWEEP - 1)
-        } else { -10_000 };
-
-        for y in 0..ch {
-            for x in 0..cw {
-                let i = y * cw + x;
-                let a = alpha[i] as u32 * fade / 255;
-                let g = glow[i] as u32;
-                let (hr, hg, hb) = rainbow(x as i32 * 1536 / cw as i32 + drift);
-                let (mut r, mut gg, mut b) = BG;
-                // Neon halo.
-                if g != 0 && neon != 0 {
-                    let k = g * neon / 255 * 150 / 255;
-                    r = (r + hr * k / 255).min(255);
-                    gg = (gg + hg * k / 255).min(255);
-                    b = (b + hb * k / 255).min(255);
-                }
-                if a != 0 {
-                    // Base: cool silver. Neon: rainbow tube with a pale core.
-                    let (sr, sg, sb) = (196u32, 202u32, 220u32);
-                    let core = a * a / 255;
-                    let nr = (hr * (255 - core / 3) + 255 * (core / 3)) / 255;
-                    let ng = (hg * (255 - core / 3) + 255 * (core / 3)) / 255;
-                    let nb = (hb * (255 - core / 3) + 255 * (core / 3)) / 255;
-                    let mut fr = (sr * (255 - neon) + nr * neon) / 255;
-                    let mut fg = (sg * (255 - neon) + ng * neon) / 255;
-                    let mut fb = (sb * (255 - neon) + nb * neon) / 255;
-                    let d = x as i32 + y as i32 / 2 - sweep_pos;
-                    if d.abs() < band {
-                        // The glisten: a rainbow band with a bright white crest.
-                        let t = (band - d.abs()) as u32 * 255 / band as u32;
-                        let (br, bgc, bb) = rainbow(d * 1536 / (2 * band) + 768);
-                        let crest = if d.abs() < 14 { (14 - d.abs()) as u32 * 255 / 14 } else { 0 };
-                        let m = t * t / 255;
-                        fr = ((fr * (255 - m) + br * m) / 255 + crest).min(255);
-                        fg = ((fg * (255 - m) + bgc * m) / 255 + crest).min(255);
-                        fb = ((fb * (255 - m) + bb * m) / 255 + crest).min(255);
-                    }
-                    r = (r * (255 - a) + fr * a) / 255;
-                    gg = (gg * (255 - a) + fg * a) / 255;
-                    b = (b * (255 - a) + fb * a) / 255;
-                }
-                frame[i] = BltPixel::new(r as u8, gg as u8, b as u8);
-            }
+        for (pixel, &(r, g, b)) in frame.iter_mut().zip(full.iter()) {
+            let mix = |bg: u32, c: u32| (bg * (255 - fade) + c * fade) / 255;
+            *pixel = BltPixel::new(mix(BG.0, r) as u8, mix(BG.1, g) as u8, mix(BG.2, b) as u8);
         }
         let _ = graphics.blt(BltOp::BufferToVideo {
-            buffer: &frame, src: BltRegion::Full, dest: (cx0, cy0), dims: (cw, ch),
+            buffer: &frame, src: BltRegion::Full, dest: (ex, ey), dims: (size, size),
         });
 
-        // Windows-style spinner: five dots chase each other round a ring,
-        // slow at the bottom and fast over the top.
         for p in spin.iter_mut() { *p = bg; }
         let period = 42.0f32;
         let centre = sp as f32 / 2.0;
         let ring = 30.0f32;
         for dot in 0..5 {
-            // Start already in orbit (one period in), so the dots never
-            // begin stacked on one point and spring apart.
+            // Start already in orbit, so the dots never begin stacked.
             let t = (f as f32 + period - dot as f32 * 5.0) / period;
             let phase = t - (t as i32) as f32;
             let tau = 6.283_185_3f32;
             let angle = tau * (phase - 0.06 * sin_f32(tau * phase));
-            let dx = sin_f32(angle) * -ring;
-            let dy = sin_f32(angle + tau / 4.0) * ring;
-            let (px, py) = (centre + dx, centre + dy);
+            let (px, py) = (centre + sin_f32(angle) * -ring, centre + sin_f32(angle + tau / 4.0) * ring);
             let level = fade.max(160) as f32;
             for yy in (py as i32 - 6).max(0)..(py as i32 + 7).min(sp as i32) {
                 for xx in (px as i32 - 6).max(0)..(px as i32 + 7).min(sp as i32) {
@@ -216,15 +102,9 @@ fn render_boot_logo(graphics: &mut GraphicsOutput, width: usize, height: usize) 
                                 else { (20.25 - dist2) / 8.0 };
                     if cover <= 0.0 { continue; }
                     let a = (cover * level) as u32;
-                    let (tr, tg, tb) = if neon > 0 {
-                        let (nr, ng, nb) = rainbow(dot * 300 + drift);
-                        ((255 * (255 - neon) + nr * neon) / 255,
-                         (255 * (255 - neon) + ng * neon) / 255,
-                         (255 * (255 - neon) + nb * neon) / 255)
-                    } else { (255, 255, 255) };
                     let q = &mut spin[yy as usize * sp + xx as usize];
-                    let mix = |o: u8, n: u32| ((o as u32 * (255 - a) + n * a) / 255) as u8;
-                    *q = BltPixel::new(mix(q.red, tr), mix(q.green, tg), mix(q.blue, tb));
+                    let mix = |o: u8| ((o as u32 * (255 - a) + 255 * a) / 255) as u8;
+                    *q = BltPixel::new(mix(q.red), mix(q.green), mix(q.blue));
                 }
             }
         }

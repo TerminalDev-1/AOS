@@ -9,7 +9,7 @@ QEMU integration tests. Start with the [root README](../README.md) and
 [`out/aos.iso`](out/aos.iso). `python aos/test.py` checks installed-disk boot and
 desktop behavior; `python aos/test_iso.py` checks live ISO boot, saves, Start
 search and pinned apps, taskbar stability, window controls, cursor cleanup and
-the neon boot logo; `python aos/test_setup.py` installs AOS from the live ISO
+the emblem boot screen; `python aos/test_setup.py` installs AOS from the live ISO
 onto a blank disk with AOS Setup, boots it and walks the first-boot OOBE;
 `python aos/test_update.py` installs a test update, reboots into it and checks
 that AOS removes it, then delivers a newer preview build through AOS Update and

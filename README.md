@@ -9,9 +9,10 @@ Update and the AOS Setup installer. Installed AOS signs in on a Welcome screen
 with the account the OOBE created, which is the device's administrator. The ring-3 `.AIS` runtime is in the kernel, but nothing launches programs now: the
 Programs app was removed and program support is being redesigned.
 
-AOS boots with a neon logo: a silver AOS wordmark glistens with two rainbow
-sweeps, then melts into a drifting neon rainbow while a ring of dots spins
-below it. **AOS Setup** (Start → Install AOS, in the live ISO) is a
+AOS boots to a black screen with the AOS emblem (a white A with a blue
+lightning bolt) fading in above a Windows 11 style spinner of white dots. The
+desktop starts empty, over a wallpaper of glowing silk strands on an
+indigo-to-blue gradient. **AOS Setup** (Start → Install AOS, in the live ISO) is a
 full-screen installer in the style of Windows Setup that partitions a blank
 disk and installs AOS onto it. An installed AOS starts with only its basic
 drivers; its first boot runs the **OOBE**, which installs the rest

@@ -81,7 +81,7 @@ static DIRTY_MAX_Y: AtomicUsize = AtomicUsize::new(0);
 static RAM_DISK_PTR: AtomicUsize = AtomicUsize::new(0);
 static RAM_DISK_SIZE: AtomicUsize = AtomicUsize::new(0);
 static USE_RAM_DISK: AtomicBool = AtomicBool::new(false);
-static WINDOW_VISIBLE: AtomicBool = AtomicBool::new(true);
+static WINDOW_VISIBLE: AtomicBool = AtomicBool::new(false);
 static WINDOW_MAXIMIZED: AtomicBool = AtomicBool::new(false);
 static SHELL_ACTIVE: AtomicUsize = AtomicUsize::new(0);
 static START_OPEN: AtomicBool = AtomicBool::new(false);
@@ -1315,8 +1315,7 @@ pub extern "sysv64" fn kernel_main(info_ptr: *const BootInfo) -> ! {
                     match scan {
                         0x4b => selected = taskbar_step(selected, -1),
                         0x4d => selected = taskbar_step(selected, 1),
-                        0x1c | 0x01 => {
-                            if scan == 0x01 { selected = 0; }
+                        0x1c => {
                             if selected != active { opened_file = None; }
                             active = selected;
                             mouse.erase(info);
@@ -1788,8 +1787,9 @@ fn system_restart() -> ! {
 }
 
 fn render_desktop(info: &BootInfo, disk: Option<RootInfo>) {
+    // The desktop starts empty: no window opens until the user opens an app.
+    let _ = disk;
     paint_wallpaper(info);
-    render_window(info, 0, disk, 0, 0);
     render_taskbar(info, 0);
 }
 
@@ -1815,23 +1815,71 @@ fn render_top_bar(info: &BootInfo) {
     }
 }
 
+/// Sine of a turn fraction: `turn` in 1/4096ths of a turn, result -2048..=2048.
+fn wave_sin(turn: i64) -> i64 {
+    let a = turn.rem_euclid(4096);
+    let x = if a < 2048 { a } else { a - 4096 };
+    let y = 4 * x * (2048 - x.abs()) / 2048;
+    y + 225 * (y * y.abs() / 2048 - y) / 1000
+}
+
+/// The wallpaper: a deep indigo-to-blue gradient with soft colour blooms and
+/// three glowing silk ribbons that weave across the screen. It is painted once
+/// into the cached wallpaper buffer.
 fn wallpaper_colour(w: i64, h: i64, x: i64, y: i64) -> [u8; 3] {
-    let mut rgb = [51 + 22 * y / h, 105 + 31 * x / w, 208 + 20 * y / h];
-    for (cx, cy, radius, colour) in [
-        (w / 7, h * 4 / 5, w * 3 / 5, [114, 70, 210]),
-        (w * 9 / 10, h * 3 / 4, w * 2 / 3, [75, 204, 244]),
+    // Base gradient along the diagonal.
+    let u = (x * 1024 / w + y * 1024 / h) / 2;
+    let stops: [(i64, [i64; 3]); 3] = [(0, [16, 14, 70]), (512, [62, 40, 172]), (1024, [30, 122, 228])];
+    let (lo, hi) = if u < 512 { (stops[0], stops[1]) } else { (stops[1], stops[2]) };
+    let t = (u - lo.0) * 1024 / (hi.0 - lo.0);
+    let mut rgb = [0i64; 3];
+    for c in 0..3 { rgb[c] = lo.1[c] + (hi.1[c] - lo.1[c]) * t.clamp(0, 1024) / 1024; }
+    let blend = |rgb: &mut [i64; 3], colour: [i64; 3], alpha: i64| {
+        let alpha = alpha.clamp(0, 255);
+        for c in 0..3 { rgb[c] = (rgb[c] * (255 - alpha) + colour[c] * alpha) / 255; }
+    };
+    // Soft colour blooms.
+    for (cx, cy, radius, colour, strength) in [
+        (w * 4 / 5, h / 4, w * 3 / 5, [196, 92, 236], 120i64),
+        (w / 6, h * 9 / 10, w * 2 / 3, [60, 200, 250], 140i64),
     ] {
-        let dx = x - cx;
-        let dy = y - cy;
+        let (dx, dy) = (x - cx, y - cy);
         let distance = dx * dx + dy * dy;
         let radius2 = radius * radius;
-        if distance < radius2 {
-            let alpha = (radius2 - distance) * 190 / radius2;
-            for channel in 0..3 {
-                rgb[channel] = (rgb[channel] * (255 - alpha) + colour[channel] * alpha) / 255;
+        if distance < radius2 { blend(&mut rgb, colour, (radius2 - distance) * strength / radius2); }
+    }
+    // Silk: bundles of thin glowing strands that sweep across and cross each other.
+    // Each bundle: centre height, swing, waves across the screen (in 1/4096 turns),
+    // phase, colour, strength.
+    let bundles: [(i64, i64, i64, i64, [i64; 3], i64); 3] = [
+        (h * 50 / 100, h * 17 / 100, 4096, 300, [88, 210, 255], 200),
+        (h * 62 / 100, h * 14 / 100, 5300, 2100, [186, 110, 255], 210),
+        (h * 40 / 100, h * 12 / 100, 3400, 3300, [255, 120, 206], 150),
+    ];
+    for (base, swing, waves, phase, colour, strength) in bundles {
+        for strand in 0..5i64 {
+            let turn = x * waves / w + phase + strand * 55;
+            let wobble = wave_sin(turn) + wave_sin(turn * 23 / 10 + phase) * 30 / 100;
+            let centre = base + strand * h * 13 / 1000 + swing * wobble / 2660;
+            let d = (y - centre).abs();
+            let thick = h * 4 / 1000 + 1;
+            let fade = 255 - strand * 38;
+            // Wide soft glow, then the thin bright strand with a white core.
+            let glow = thick * 9;
+            if d < glow {
+                blend(&mut rgb, colour, (glow - d) * (glow - d) * strength / (glow * glow) / 5 * fade / 255);
+                if d < thick {
+                    let k = (thick - d) * 1024 / thick;
+                    blend(&mut rgb, colour, k * strength / 1024 * fade / 255);
+                    if d * 3 < thick { blend(&mut rgb, [255, 255, 255], 90 * fade / 255); }
+                }
             }
         }
     }
+    // Gentle vignette keeps the corners deep.
+    let (nx, ny) = ((x - w / 2) * 1024 / w, (y - h / 2) * 1024 / h);
+    let edge = ((nx * nx + ny * ny) / 1024).min(1024);
+    blend(&mut rgb, [8, 8, 40], edge * 60 / 1024);
     [rgb[0] as u8, rgb[1] as u8, rgb[2] as u8]
 }
 

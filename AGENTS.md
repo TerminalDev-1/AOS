@@ -11,8 +11,8 @@ input, and offers Files, Write, Terminal, ADisk, System Health, Update and
 (in the live ISO) the full-screen AOS Setup installer, followed on the first
 boot of an installed disk by a full-screen OOBE that installs the drivers
 beyond the basic set and asks for region, device name and user; later boots
-open on a Welcome sign-in screen for that administrator account. The loader shows a neon
-rainbow boot logo with a spinner and boots a newer `KERNEL.ELF` installed by
+open on a Welcome sign-in screen for that administrator account. The loader shows the AOS
+emblem with a white spinner and boots a newer `KERNEL.ELF` installed by
 AOS Update from the data volume; updates come from `updates/` in this
 repository through the host bridge in `aos/bridge.py`. The ring-3 `.AIS` runtime (`docs/AIS-PROGRAMMING.md`) is kept but unreachable:
 the Programs app was removed on 2026-12-11 and programs are to be redesigned.
@@ -34,7 +34,7 @@ only real hardware AOS has run on so far.
    and `python aos/test_update.py` before calling a build working. The first
    boots an installed disk in QEMU; the second boots the ISO without a writable
    disk and checks the live RAM volume, taskbar, Start menu, window controls,
-   cursor and neon boot logo; the third installs AOS onto a blank SATA disk on a
+   cursor and the emblem boot screen; the third installs AOS onto a blank SATA disk on a
    q35 (AHCI) machine with AOS Setup, walks the first-boot OOBE
    (driver install, profile), signs in, and updates the installed disk's
    kernel and boot loader with AOS Update; the fourth runs Test update (install, reboot into it,
