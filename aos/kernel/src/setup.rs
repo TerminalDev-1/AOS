@@ -2,8 +2,10 @@
 //!
 //! It runs from the live ISO and installs AOS onto the primary-master ATA
 //! disk with the same layout as `install.py`: an MBR, a FAT16 EFI system
-//! partition holding this loader as `\EFI\BOOT\BOOTX64.EFI`, and the FAT12
-//! AOS data volume.
+//! partition holding this loader as `\EFI\BOOT\BOOTX64.EFI`, and the AOS
+//! data volume: a FAT16 volume that fills the rest of the disk (up to 2 GB,
+//! with the cluster size scaled to the space) and receives a copy of the
+//! starter files from the seed image.
 
 use super::*;
 
@@ -15,6 +17,48 @@ const ROOT_SECTORS: u32 = ROOT_ENTRIES * 32 / 512;
 const CLUSTER_SECTORS: u32 = 2;
 const DATA_LBA: u32 = 1 + 2 * FAT_SECTORS + ROOT_SECTORS;
 const DATA_PARTITION_START: u32 = PARTITION_START + VOLUME_SECTORS;
+/// The data volume's root directory, in entries and sectors.
+const DATA_ROOT_ENTRIES: u32 = 512;
+const DATA_ROOT_SECTORS: u32 = DATA_ROOT_ENTRIES * 32 / 512;
+/// FAT16 holds at most 65524 clusters.
+const DATA_MAX_CLUSTERS: u32 = 65524;
+/// The smallest disk Setup accepts after the system partition: 4 MiB.
+const DATA_MIN_SECTORS: u32 = 8192;
+
+/// The data volume's geometry for `available` sectors: sectors per cluster,
+/// sectors per FAT and the volume's total sectors. Small disks get small
+/// clusters and large ones big clusters, so the 65524-cluster FAT16 limit
+/// (2 GB with 32 KiB clusters) is only reached on big disks.
+fn data_layout(available: u32) -> (u32, u32, u32) {
+    let spc = [8u32, 16, 32, 64].into_iter()
+        .find(|spc| available <= spc * 65000).unwrap_or(64);
+    let guess = (available / spc).min(DATA_MAX_CLUSTERS);
+    let fat = ((guess + 2) * 2).div_ceil(512);
+    let data_lba = 1 + 2 * fat + DATA_ROOT_SECTORS;
+    let clusters = (available.saturating_sub(data_lba) / spc).min(DATA_MAX_CLUSTERS);
+    (spc, fat, data_lba + clusters * spc)
+}
+
+/// Copies one folder of the seed volume into the new volume.
+fn copy_folder(source: RootInfo, target: RootInfo, from: u16, to: u16, depth: usize) -> bool {
+    let mut index = 0;
+    let mut content = [0u8; 8192];
+    while let Some(file) = file_at_directory(source, from, index) {
+        index += 1;
+        if file.attributes & 0x10 != 0 {
+            if depth >= 2 { continue; }
+            let Some(folder) = make_directory(target, to, &file.name) else { return false };
+            if !copy_folder(source, target, file.first_cluster, folder, depth + 1) { return false; }
+        } else {
+            if file.size as usize > content.len() { return false; }
+            let length = read_file(source, file, &mut content);
+            if length != file.size as usize { return false; }
+            let Some(first) = write_chain(target, &content[..length]) else { return false };
+            if !add_entry(target, to, &file.name, file.attributes, first, file.size) { return false; }
+        }
+    }
+    true
+}
 
 pub(crate) const PAGE_LANGUAGE: u8 = 0;
 pub(crate) const PAGE_INSTALL_NOW: u8 = 1;
@@ -62,7 +106,7 @@ impl Setup {
     }
 
     fn disk_fits(&self, info: &BootInfo) -> bool {
-        let needed = DATA_PARTITION_START as u64 + (info.seed_size as u64).div_ceil(512);
+        let needed = DATA_PARTITION_START as u64 + DATA_MIN_SECTORS as u64;
         self.disk_sectors.is_some_and(|s| s as u64 >= needed)
             && !info.loader_image.is_null() && !info.seed.is_null()
     }
@@ -445,7 +489,6 @@ fn draw_start_emblem_small(info: &BootInfo, x: usize, y: usize) {
 pub(crate) fn install(info: &BootInfo, setup: &mut Setup,
                       progress: &mut dyn FnMut(&Setup)) -> bool {
     let image = unsafe { core::slice::from_raw_parts(info.loader_image, info.loader_image_size) };
-    let seed = unsafe { core::slice::from_raw_parts(info.seed, info.seed_size) };
     let clusters = image.len().div_ceil(512 * CLUSTER_SECTORS as usize) as u32;
     let mut last = (usize::MAX, u32::MAX);
     let mut report = |setup: &mut Setup, step: usize, percent: u32| {
@@ -540,19 +583,69 @@ pub(crate) fn install(info: &BootInfo, setup: &mut Setup,
     }
     report(setup, 1, 100);
 
-    // 3. Installing features: the AOS data volume.
+    // 3. Installing features: the AOS data volume, a FAT16 volume that fills
+    //    the rest of the disk, then the starter files copied into it.
     report(setup, 2, 0);
-    let seed_sectors = (seed.len() / 512) as u32;
-    for index in 0..seed_sectors {
-        let mut sector = [0u8; 512];
-        sector.copy_from_slice(&seed[index as usize * 512..][..512]);
-        if !write(DATA_PARTITION_START + index, &sector) { return false; }
-        report(setup, 2, (index + 1) * 100 / seed_sectors);
+    let disk_sectors = ata_identify_sectors().unwrap_or(0);
+    let available = disk_sectors.saturating_sub(DATA_PARTITION_START).max(DATA_MIN_SECTORS);
+    let (spc, fat_sectors, volume_sectors) = data_layout(available);
+    let mut data_boot = [0u8; 512];
+    data_boot[..3].copy_from_slice(b"\xeb\x3c\x90");
+    data_boot[3..11].copy_from_slice(b"AOS     ");
+    data_boot[11..13].copy_from_slice(&512u16.to_le_bytes());
+    data_boot[13] = spc as u8;
+    data_boot[14..16].copy_from_slice(&1u16.to_le_bytes());
+    data_boot[16] = 2;
+    data_boot[17..19].copy_from_slice(&(DATA_ROOT_ENTRIES as u16).to_le_bytes());
+    if volume_sectors < 65536 {
+        data_boot[19..21].copy_from_slice(&(volume_sectors as u16).to_le_bytes());
     }
+    data_boot[21] = 0xf8;
+    data_boot[22..24].copy_from_slice(&(fat_sectors as u16).to_le_bytes());
+    data_boot[24..28].copy_from_slice(&[63, 0, 255, 0]);
+    data_boot[28..32].copy_from_slice(&DATA_PARTITION_START.to_le_bytes());
+    data_boot[32..36].copy_from_slice(&volume_sectors.to_le_bytes());
+    data_boot[36] = 0x80;
+    data_boot[38] = 0x29;
+    data_boot[39..43].copy_from_slice(&0xA064_2027u32.to_le_bytes());
+    data_boot[43..54].copy_from_slice(b"AOS DATA   ");
+    data_boot[54..62].copy_from_slice(b"FAT16   ");
+    data_boot[510] = 0x55;
+    data_boot[511] = 0xaa;
+    if !write(DATA_PARTITION_START, &data_boot) { return false; }
+    let format_sectors = 2 * fat_sectors + DATA_ROOT_SECTORS;
+    for index in 0..format_sectors {
+        let mut sector = [0u8; 512];
+        if index % fat_sectors.max(1) == 0 && index < 2 * fat_sectors {
+            sector[..4].copy_from_slice(&[0xf8, 0xff, 0xff, 0xff]);
+        }
+        if !write(DATA_PARTITION_START + 1 + index, &sector) { return false; }
+        report(setup, 2, (index + 1) * 40 / format_sectors);
+    }
+    set_seed(info.seed as usize, info.seed_size);
+    let Some(source) = read_seed_info() else { return false };
+    let data_lba = 1 + 2 * fat_sectors + DATA_ROOT_SECTORS;
+    let target = RootInfo {
+        fat_lba: DATA_PARTITION_START + 1,
+        fat_size: fat_sectors,
+        fat_count: 2,
+        lba: DATA_PARTITION_START + 1 + 2 * fat_sectors,
+        sectors: DATA_ROOT_SECTORS,
+        data_lba: DATA_PARTITION_START + data_lba,
+        volume_end_lba: DATA_PARTITION_START + volume_sectors,
+        sectors_per_cluster: spc,
+        entries: 0,
+        source: SOURCE_DISK,
+        fat16: true,
+    };
+    report(setup, 2, 50);
+    if !copy_folder(source, target, 0, 0, 0) { return false; }
+    report(setup, 2, 100);
 
     // 4. Installing updates: read back and verify what was written.
     report(setup, 3, 0);
-    let checks = [(PARTITION_START, &boot[..]), (cluster_lba(3), &bootdir[..])];
+    let checks = [(PARTITION_START, &boot[..]), (cluster_lba(3), &bootdir[..]),
+                  (DATA_PARTITION_START, &data_boot[..])];
     for (lba, expected) in checks {
         let mut back = [0u8; 512];
         if !ata_read_sector_raw(lba, &mut back) || back[..] != expected[..] { return false; }
@@ -580,7 +673,7 @@ pub(crate) fn install(info: &BootInfo, setup: &mut Setup,
         mbr[at + 12..at + 16].copy_from_slice(&sectors.to_le_bytes());
     };
     partition(0, 0xef, PARTITION_START, VOLUME_SECTORS);
-    partition(1, 0x01, DATA_PARTITION_START, seed_sectors);
+    partition(1, 0x01, DATA_PARTITION_START, volume_sectors);
     mbr[510] = 0x55;
     mbr[511] = 0xaa;
     // Ask the installed system to run the first-boot OOBE.

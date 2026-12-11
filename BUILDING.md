@@ -164,6 +164,14 @@ Health; Start opens centred above it. Start has the only search box; type as soo
 blinks in the box). Drag a window by its title bar to move it; it stays on
 screen between the top bar and the taskbar.
 
+**The data volume.** AOS Setup formats the rest of the disk as a FAT16 volume
+(partition type 0x01, volume `AOS (C:)`) and copies the starter files from the
+seed image into it: up to 2 GB (65524 clusters), with the cluster size scaled
+to the free space (4 KiB on small disks up to 32 KiB on disks of 2 GB or more).
+The live session still uses the 1.44 MB FAT12 seed in RAM. The kernel reads
+both FAT12 and FAT16, so installs made by earlier previews keep working (their
+volume stays 1.4 MB until reinstalled).
+
 **Files** has a navigation pane with Home and This PC: the AOS drive
 (`AOS (C:)`, or `AOS Live (RAM)` in the live session) with a bar and the free
 and total space of its FAT12 volume.

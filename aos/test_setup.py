@@ -34,7 +34,7 @@ def esp_loader(disk):
         image.seek((ESP_DATA_LBA + (first - 2) * 2) * 512)
         return first, size, image.read(size)
 
-DISK_BYTES = 64 * 1024 * 1024
+DISK_BYTES = int(os.environ.get("AOS_SETUP_DISK_MB", 64)) * 1024 * 1024
 
 
 def main():
@@ -106,6 +106,43 @@ def main():
         "Setup did not write the AOS partition table"
 
     assert mbr[0x1a0:0x1a8] == b"AOSOOBE1", "Setup did not request the first-boot OOBE"
+
+    # The data volume is a FAT16 volume that fills the disk, not the 1.4 MB seed.
+    start, total = struct.unpack_from("<II", mbr, 462 + 8)
+    with open(disk, "rb") as installed:
+        installed.seek(start * 512)
+        volume = installed.read(total * 512)
+    assert volume[54:62] == b"FAT16   ", "the data volume is not FAT16"
+    assert struct.unpack_from("<I", volume, 32)[0] == total, "BPB size differs from the partition"
+    assert total * 512 > min(16 * 1024 * 1024, DISK_BYTES // 4), f"data volume is only {total * 512} bytes"
+    print(f"[aos] installed data volume: {total * 512 / 1048576:.0f} MB, {volume[13]} sectors per cluster")
+    sectors_per_cluster = volume[13]
+    reserved, fat_sectors = struct.unpack_from("<H", volume, 14)[0], struct.unpack_from("<H", volume, 22)[0]
+    root_entries = struct.unpack_from("<H", volume, 17)[0]
+    root_at = (reserved + 2 * fat_sectors) * 512
+    data_at = root_at + root_entries * 32
+
+    def entries(chunk):
+        for at in range(0, len(chunk), 32):
+            entry = chunk[at:at + 32]
+            if entry[0] == 0:
+                break
+            if entry[0] != 0xe5 and entry[11] != 0x0f:
+                yield entry[:11].decode("latin1"), entry[11], struct.unpack_from("<H", entry, 26)[0], \
+                    struct.unpack_from("<I", entry, 28)[0]
+
+    def cluster_data(cluster, size):
+        at = data_at + (cluster - 2) * sectors_per_cluster * 512
+        return volume[at:at + max(size, 1)]
+
+    root = {name: (attrs, cluster, size) for name, attrs, cluster, size in
+            entries(volume[root_at:data_at])}
+    assert "README  TXT" in root and "HELLO   AIS" in root and "DOCS       " in root, \
+        f"starter files missing from the new volume: {sorted(root)}"
+    attrs, cluster, size = root["README  TXT"]
+    assert cluster_data(cluster, size).startswith(b"AOS\r\n===\r\n"), "README.TXT was not copied"
+    docs = {name: (c, z) for name, a, c, z in entries(cluster_data(root["DOCS       "][1], 512))}
+    assert "GUIDE   TXT" in docs, f"the DOCS folder was not copied: {sorted(docs)}"
 
     # A newer release for AOS Update: this kernel and loader, marked 9999.
     kernel = (OUT / "kernel.elf").read_bytes()
@@ -225,10 +262,21 @@ def main():
         m.key("ret")
         time.sleep(.6)
         m.screenshot(str(OUT / "oobe-terminal-preview.png"))
+        # System Health and Files on the installed disk show the big volume.
+        for opened, (query, label, shot) in enumerate((
+                (b"health", b"System Health", "installed-health-preview.png"),
+                (b"files", b"Files", "installed-files-preview.png"))):
+            m.key("meta_l")
+            wait_log(b"AOS Start menu opened", 2 + opened)
+            m.type(query.decode())
+            m.key("ret")
+            wait_log(b"AOS Start launched: " + label, 1)
+            time.sleep(1.4)
+            m.screenshot(str(OUT / shot))
         # Update the installed system normally: kernel, restart, then the
         # new kernel finishes the update by installing the new boot loader.
         m.key("meta_l")
-        wait_log(b"AOS Start menu opened", 2)
+        wait_log(b"AOS Start menu opened", 4)
         m.type("update")
         m.key("ret")
         wait_log(b"AOS Start launched: Update")
