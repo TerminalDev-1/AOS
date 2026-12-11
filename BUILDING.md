@@ -137,6 +137,17 @@ zoom-to-fit so every guest pixel maps to one screen pixel. Override it with
 `--resolution WxH`. Without the entry the firmware default (1280x800) is used,
 as in the tests.
 
+## Booting on a PC
+
+AOS has been tested only in QEMU. To try it on a real UEFI PC, copy
+`aos/out/esp/EFI/BOOT/BOOTX64.EFI` to `\EFI\BOOT\BOOTX64.EFI` on a FAT32 USB
+stick (the loader carries the kernel and the live data volume), turn Secure
+Boot off, and pick the stick's UEFI entry in the firmware boot menu. It runs
+live from RAM. If the loader cannot start AOS, it stops with the reason on
+screen instead of returning to the firmware, which would boot the next entry.
+The loader keeps everything it hands the kernel below 4 GiB, because the
+kernel maps only the first 4 GiB.
+
 ## Input
 
 The QEMU launcher enables an absolute pointer: the AOS cursor follows the

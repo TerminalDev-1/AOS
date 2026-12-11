@@ -345,7 +345,7 @@ fn own_image() -> Option<alloc::vec::Vec<u8>> {
 
 fn copy_to_pages(bytes: &[u8]) -> Option<*mut u8> {
     if bytes.is_empty() { return None; }
-    let pages = boot::allocate_pages(boot::AllocateType::AnyPages, MemoryType::LOADER_DATA,
+    let pages = boot::allocate_pages(boot::AllocateType::MaxAddress(BELOW_4_GIB), MemoryType::LOADER_DATA,
                                      bytes.len().div_ceil(PAGE)).ok()?;
     unsafe { copy_nonoverlapping(bytes.as_ptr(), pages.as_ptr(), bytes.len()) };
     Some(pages.as_ptr())
@@ -403,6 +403,23 @@ fn load_kernel(elf: &[u8]) -> Result<usize, Status> {
     Ok(entry)
 }
 
+/// Stops on screen with the reason. Returning an error to the firmware would
+/// make it boot the next entry (often another OS) with no trace of why.
+fn halt(screen: Option<Handle>, reason: &str, status: Status) -> ! {
+    // The loader held the screen exclusively for the boot logo, which
+    // detaches the firmware's text console: reconnect it, then repaint.
+    if let Some(handle) = screen {
+        let _ = boot::connect_controller(handle, &[], None, true);
+    }
+    uefi::system::with_stdout(|out| { let _ = out.reset(false); let _ = out.clear(); });
+    uefi::println!("AOS could not start: {} ({:?})", reason, status);
+    uefi::println!("Hold the power button to turn the computer off.");
+    loop { boot::stall(Duration::from_secs(1)); }
+}
+
+/// The kernel maps only the first 4 GiB, so everything it is handed lives below.
+const BELOW_4_GIB: u64 = 0xffff_ffff;
+
 #[entry]
 fn main() -> Status {
     if uefi::helpers::init().is_err() {
@@ -410,10 +427,10 @@ fn main() -> Status {
     }
     uefi::println!("AOS: displaying boot logo before kernel load");
     let Ok(handle) = boot::get_handle_for_protocol::<GraphicsOutput>() else {
-        return Status::UNSUPPORTED;
+        halt(None, "this computer's firmware has no graphics output (GOP)", Status::UNSUPPORTED);
     };
     let Ok(mut graphics) = boot::open_protocol_exclusive::<GraphicsOutput>(handle) else {
-        return Status::DEVICE_ERROR;
+        halt(Some(handle), "could not open the graphics output", Status::DEVICE_ERROR);
     };
     if let Some(wanted) = requested_resolution() {
         let mode = graphics.modes().find(|mode| mode.info().resolution() == wanted);
@@ -433,14 +450,15 @@ fn main() -> Status {
         .or_else(|_| load_kernel(KERNEL)) {
         Ok(entry) => entry,
         Err(status) => {
-            uefi::println!("AOS: kernel ELF load failed: {:?}", status);
-            return status;
+            drop(graphics);
+            halt(Some(handle), "could not load the kernel into memory at 0x04000000", status)
         }
     };
-    let Ok(ramdisk) = boot::allocate_pages(boot::AllocateType::AnyPages,
+    let Ok(ramdisk) = boot::allocate_pages(boot::AllocateType::MaxAddress(BELOW_4_GIB),
                                           MemoryType::LOADER_DATA,
                                           SEED.len().div_ceil(PAGE)) else {
-        return Status::OUT_OF_RESOURCES;
+        drop(graphics);
+        halt(Some(handle), "not enough memory for the live disk", Status::OUT_OF_RESOURCES);
     };
     unsafe { copy_nonoverlapping(SEED.as_ptr(), ramdisk.as_ptr(), SEED.len()) };
     let seed_copy = copy_to_pages(SEED).unwrap_or(core::ptr::null_mut());
@@ -473,9 +491,9 @@ fn main() -> Status {
     };
     drop(framebuffer);
     drop(graphics);
-    let Ok(stack) = boot::allocate_pages(boot::AllocateType::AnyPages,
+    let Ok(stack) = boot::allocate_pages(boot::AllocateType::MaxAddress(BELOW_4_GIB),
                                           MemoryType::LOADER_DATA, 16) else {
-        return Status::OUT_OF_RESOURCES;
+        halt(Some(handle), "not enough memory for the kernel stack", Status::OUT_OF_RESOURCES);
     };
     let stack_top = (stack.as_ptr() as usize + 16 * PAGE - 8) & !15usize | 8;
     unsafe { (stack_top as *mut usize).write(0) };
