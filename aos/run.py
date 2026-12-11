@@ -8,7 +8,7 @@ import sys
 import threading
 from pathlib import Path
 
-from apps import install_demo_folder, install_hello
+from apps import install_demo_folder
 from seed import build_seed
 from bridge import PORT as BRIDGE_PORT, serve as serve_bridge
 
@@ -35,12 +35,10 @@ def prepare(build=True):
     OUT.mkdir(parents=True, exist_ok=True)
     seed_image = OUT / "seed.img"
     build_seed(seed_image)
-    install_hello(seed_image)
     install_demo_folder(seed_image)
     data_image = OUT / "data.img"
     if not data_image.exists():
         shutil.copy2(seed_image, data_image)
-    install_hello(data_image, OUT / "HELLO.AIS")
     install_demo_folder(data_image)
     if build:
         subprocess.run(["cargo", "build", "--release", "--target", "x86_64-unknown-none"],

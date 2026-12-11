@@ -85,3 +85,82 @@ pub(crate) fn temperature() -> Option<u32> {
     let degrees = tenths / 10;
     (1..120).contains(&degrees).then_some(degrees)
 }
+
+// ------------------------------------------------------------ ACPI power off
+
+fn phys_u32(addr: usize) -> u32 { unsafe { core::ptr::read_unaligned(addr as *const u32) } }
+fn phys_u64(addr: usize) -> u64 { unsafe { core::ptr::read_unaligned(addr as *const u64) } }
+
+/// Powers the machine off through ACPI: finds the FADT through the RSDP the
+/// firmware handed over, reads the sleep type of the S5 (soft-off) state out
+/// of the DSDT, and writes it with the sleep-enable bit to the PM1 control
+/// registers. Returns only if the firmware's tables are missing or the write
+/// did not power the machine off. Everything is read from identity-mapped
+/// memory below 4 GiB and checked before it is touched.
+pub(crate) fn acpi_power_off(rsdp: usize) {
+    const LIMIT: usize = 0xffff_f000;
+    if rsdp == 0 || rsdp >= LIMIT { return; }
+    unsafe { if core::slice::from_raw_parts(rsdp as *const u8, 8) != b"RSD PTR " { return; } }
+    let revision = unsafe { *((rsdp + 15) as *const u8) };
+    let xsdt = if revision >= 2 { phys_u64(rsdp + 24) as usize } else { 0 };
+    let (root, wide) = if xsdt != 0 && xsdt < LIMIT { (xsdt, true) } else { (phys_u32(rsdp + 16) as usize, false) };
+    if root == 0 || root >= LIMIT { return; }
+    let length = phys_u32(root + 4) as usize;
+    if length < 36 || length > 0x10000 { return; }
+    let step = if wide { 8 } else { 4 };
+    let mut fadt = 0usize;
+    let mut entry = root + 36;
+    while entry + step <= root + length {
+        let table = if wide { phys_u64(entry) as usize } else { phys_u32(entry) as usize };
+        if table != 0 && table < LIMIT
+            && unsafe { core::slice::from_raw_parts(table as *const u8, 4) } == b"FACP" {
+            fadt = table;
+            break;
+        }
+        entry += step;
+    }
+    if fadt == 0 { return; }
+    let fadt_len = phys_u32(fadt + 4) as usize;
+    let dsdt = if fadt_len >= 148 && phys_u64(fadt + 140) != 0 && (phys_u64(fadt + 140) as usize) < LIMIT {
+        phys_u64(fadt + 140) as usize
+    } else { phys_u32(fadt + 40) as usize };
+    if dsdt == 0 || dsdt >= LIMIT { return; }
+    let dsdt_len = phys_u32(dsdt + 4) as usize;
+    if dsdt_len < 44 || dsdt_len > 0x400000 { return; }
+    let aml = unsafe { core::slice::from_raw_parts(dsdt as *const u8, dsdt_len) };
+    // _S5_ is a package: PackageOp, length, count, then the SLP_TYPa and
+    // SLP_TYPb values, each a byte (optionally behind a BytePrefix 0x0a).
+    let mut types = None;
+    let mut i = 36;
+    while i + 12 < aml.len() {
+        if &aml[i..i + 4] == b"_S5_" && aml[i + 4] == 0x12 {
+            let mut p = i + 5;
+            p += 1 + ((aml[p] >> 6) & 3) as usize; // PkgLength
+            p += 1;                                // NumElements
+            let value = |p: &mut usize| {
+                if aml[*p] == 0x0a { *p += 1; }
+                let v = aml[*p]; *p += 1; v
+            };
+            let a = value(&mut p);
+            let b = value(&mut p);
+            types = Some((a as u16, b as u16));
+            break;
+        }
+        i += 1;
+    }
+    let Some((slp_a, slp_b)) = types else { return };
+    let pm1a = phys_u32(fadt + 64) as u16;
+    let pm1b = phys_u32(fadt + 68) as u16;
+
+    // Enable ACPI first if the firmware left it off (SCI_EN is bit 0 of PM1a_CNT).
+    let smi = phys_u32(fadt + 48) as u16;
+    let (enable, disable) = (unsafe { *((fadt + 52) as *const u8) }, unsafe { *((fadt + 53) as *const u8) });
+    let _ = disable;
+    if pm1a != 0 && inw(pm1a) & 1 == 0 && smi != 0 && enable != 0 {
+        outb(smi, enable);
+        for _ in 0..3000 { if inw(pm1a) & 1 != 0 { break; } for _ in 0..1000 { core::hint::spin_loop(); } }
+    }
+    if pm1a != 0 { outw(pm1a, (slp_a << 10) | 1 << 13); }
+    if pm1b != 0 { outw(pm1b, (slp_b << 10) | 1 << 13); }
+    for _ in 0..50_000_000u32 { core::hint::spin_loop(); }
+}

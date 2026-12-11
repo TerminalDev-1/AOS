@@ -1,5 +1,5 @@
 //! Disk sector access (AHCI when the PC has it, legacy IDE otherwise) and the
-//! FAT12 volume used for files and AIS programs.
+//! FAT12, FAT16 and FAT32 volumes used for files.
 
 use super::*;
 use core::sync::atomic::{AtomicBool as SpaceFlag, AtomicU8, AtomicU32};
@@ -172,22 +172,6 @@ pub(crate) struct FileEntry {
     pub(crate) attributes: u8,
     pub(crate) first_cluster: u32,
     pub(crate) size: u32,
-}
-
-#[allow(dead_code)] // for the redesigned program runtime
-pub(crate) const AIS64_MAGIC: &[u8; 8] = b"AIS64\0\x01\0";
-
-#[allow(dead_code)] // for the redesigned program runtime
-pub(crate) fn run_ais64(root: RootInfo, file: FileEntry, runtime: Option<&mut user::Runtime>,
-             output: &mut [u8; 256]) -> Option<usize> {
-    if file.size < 17 || file.size > 4096 { return None; }
-    let mut image = [0u8; 4096];
-    let count = read_file(root, file, &mut image);
-    if count != file.size as usize || &image[..8] != AIS64_MAGIC { return None; }
-    let length = u32::from_le_bytes(image[8..12].try_into().ok()?) as usize;
-    let entry = u32::from_le_bytes(image[12..16].try_into().ok()?) as usize;
-    if length == 0 || length > count - 16 || entry >= length { return None; }
-    runtime?.run(&image[16..16 + length], entry, output)
 }
 
 pub(crate) fn inw(port: u16) -> u16 {
@@ -460,10 +444,30 @@ pub(crate) fn file_at_directory(root: RootInfo, directory: u32, wanted: usize) -
 }
 
 pub(crate) fn directory_count(root: RootInfo, directory: u32) -> usize {
-    if directory == 0 { return root.entries; }
     let mut count = 0usize;
-    while file_at_directory(root, directory, count).is_some() { count += 1; }
+    walk_directory(root, directory, &mut |lba| {
+        let mut data = [0u8; 512];
+        if !sector_read(root, lba, &mut data) { return false; }
+        for slot in 0..16 {
+            let entry = &data[slot * 32..slot * 32 + 32];
+            if entry[0] == 0 { return false; }
+            if entry[0] == 0xe5 || entry[11] == 0x0f || entry[11] & 0x08 != 0
+                || (directory != 0 && entry[0] == b'.') { continue; }
+            count += 1;
+        }
+        true
+    });
     count
+}
+
+/// Finds a file or folder by its 8.3 name inside a directory (0 = the root).
+pub(crate) fn find_in(root: RootInfo, directory: u32, name: &[u8; 11]) -> Option<FileEntry> {
+    let mut index = 0usize;
+    while let Some(file) = file_at_directory(root, directory, index) {
+        if &file.name == name { return Some(file); }
+        index += 1;
+    }
+    None
 }
 
 pub(crate) fn find_file(root: RootInfo, name: &[u8; 11]) -> Option<FileEntry> {
@@ -789,17 +793,24 @@ pub(crate) fn make_directory(root: RootInfo, parent: u32, name: &[u8; 11]) -> Op
 
 /// Removes a root-directory file and frees its clusters.
 pub(crate) fn delete_file(root: RootInfo, name: &[u8; 11]) -> bool {
-    let Some(file) = find_file(root, name) else { return false };
+    delete_entry(root, 0, name)
+}
+
+/// Removes a file, or an empty folder, from a directory (0 = the root) and
+/// frees its clusters.
+pub(crate) fn delete_entry(root: RootInfo, directory: u32, name: &[u8; 11]) -> bool {
+    let Some(file) = find_in(root, directory, name) else { return false };
+    if file.attributes & 0x10 != 0 && directory_count(root, file.first_cluster) != 0 { return false; }
     let mut removed = false;
     let mut failed = false;
-    walk_directory(root, 0, &mut |lba| {
-        let mut directory = [0u8; 512];
-        if !sector_read(root, lba, &mut directory) { failed = true; return false; }
+    walk_directory(root, directory, &mut |lba| {
+        let mut data = [0u8; 512];
+        if !sector_read(root, lba, &mut data) { failed = true; return false; }
         for slot in 0..16 {
             let at = slot * 32;
-            if &directory[at..at + 11] == name {
-                directory[at] = 0xe5;
-                if !sector_write(root, lba, &directory) { failed = true; }
+            if &data[at..at + 11] == name {
+                data[at] = 0xe5;
+                if !sector_write(root, lba, &data) { failed = true; }
                 removed = true;
                 return false;
             }

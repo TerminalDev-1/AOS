@@ -41,6 +41,13 @@ impl SignIn {
         let Some(started) = self.welcome_started else { return Action::None };
         if now.wrapping_sub(started) >= WELCOME_TICKS {
             serial_write(b"AOS signed in\r\n");
+            if drivers::installed(drivers::CLOCK) {
+                let (hour, minute, day, month, _) = read_clock();
+                let mut line = TextBuf::new();
+                line.push(b"AOS local time ").two(hour as u64).push(b":").two(minute as u64)
+                    .push(b" on ").two(day as u64).push(b"/").two(month as u64).push(b"\r\n");
+                serial_write(line.as_str().as_bytes());
+            }
             return Action::Done;
         }
         if now.wrapping_sub(self.last_frame) >= 4 { self.last_frame = now; return Action::Redraw; }

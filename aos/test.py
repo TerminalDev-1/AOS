@@ -10,7 +10,7 @@ from pathlib import Path
 from PIL import Image, ImageChops
 
 from run import OUT, ROOT, find_qemu, media_args, prepare
-from apps import MAGIC, install_binary, install_demo_folder, install_hello
+from apps import install_demo_folder
 from install import DATA_PARTITION_START, build_boot_image
 
 from qemu import Machine
@@ -20,7 +20,6 @@ def main():
     code, vars_image = prepare()
     data_image = OUT / "test-data.img"
     shutil.copy2(OUT / "seed.img", data_image)
-    install_hello(data_image)
     install_demo_folder(data_image)
     with data_image.open("rb") as source:
         boot = source.read(512)
@@ -50,8 +49,6 @@ def main():
             raise AssertionError("AOS did not reach its post-UEFI kernel")
         assert b"Own page tables at 0x" in serial.read_bytes(), \
             "kernel did not install its page tables"
-        assert b"AIS64 separate page tables at 0x" in serial.read_bytes(), \
-            "AIS64 user runtime did not install a separate address space"
         assert b"PIT timer ticks confirmed" in serial.read_bytes(), \
             "kernel timer did not fire"
         assert b"AOS data volume found on IDE" in serial.read_bytes(), \
@@ -88,6 +85,18 @@ def main():
             "File Manager did not read text inside a folder"
         m.key("esc")
         m.key("esc")
+        # Files: Ctrl+N makes a folder, Delete (pressed twice to confirm) removes it.
+        m.key("ctrl", "n")
+        time.sleep(.4)
+        assert b"AOS folder created" in serial.read_bytes(), "Files could not create a folder"
+        m.screenshot(str(OUT / "files-new-folder-preview.png"))
+        m.key("delete")
+        time.sleep(.3)
+        assert b"AOS Files item deleted" not in serial.read_bytes(), "Delete did not ask first"
+        m.screenshot(str(OUT / "files-delete-confirm-preview.png"))
+        m.key("delete")
+        time.sleep(.4)
+        assert b"AOS Files item deleted" in serial.read_bytes(), "Files could not delete the folder"
         # Cursor starts at screen centre. Move into the Write taskbar button
         # (the taskbar is centred: Start, a 16 px gap, then 56 px tiles).
         apps_x = (1280 - (56 + 16 + 5 * 56)) // 2 + 56 + 16

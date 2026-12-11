@@ -238,58 +238,117 @@ fn install_now_button(info: &BootInfo) -> (usize, usize, usize, usize) {
 
 const INK: [u8; 3] = [24, 32, 52];
 const MUTED: [u8; 3] = [92, 104, 128];
-const ACCENT: [u8; 3] = [0, 103, 192];
 
 /// Paints the whole Setup screen: backdrop, then the dialog.
 pub(crate) fn render(info: &BootInfo, setup: &Setup) {
+    LAST_PAGE.store(255, Ordering::Relaxed);
     backdrop(info, 0, 0, info.width, info.height);
     render_dialog(info, setup);
 }
 
-/// Deep indigo-to-blue backdrop, like the Windows Setup background.
+/// The AOS wallpaper (with its giant glass A) behind the glass dialog.
 fn backdrop(info: &BootInfo, x: usize, y: usize, w: usize, h: usize) {
-    for row in y..(y + h).min(info.height) {
-        let t = (row * 255 / info.height.max(1)) as u32;
-        let rgb = [(34 * (255 - t) + 18 * t) / 255, (26 * (255 - t) + 64 * t) / 255,
-                   (92 * (255 - t) + 140 * t) / 255];
-        fill_rect(info, x, row, w, 1, [rgb[0] as u8, rgb[1] as u8, rgb[2] as u8]);
+    paint_wallpaper_region(info, x, y, w, h);
+}
+
+const BRAND: [u8; 3] = [84, 92, 236];
+static LAST_PAGE: AtomicU8 = AtomicU8::new(255);
+
+/// How far a rounded corner of radius `r` cuts into the row `row` rows from the edge.
+fn corner_inset(r: usize, row: usize) -> usize {
+    if row >= r { return 0; }
+    let d = (r - row) as u64;
+    r - isqrt_u64((r * r) as u64 - d * d + d).min(r as u64) as usize
+}
+
+/// A glossy highlight over the top of a rounded shape, fading downwards.
+fn gloss(info: &BootInfo, x: usize, y: usize, w: usize, r: usize, rows: usize, strongest: u8) {
+    for row in 0..rows {
+        let alpha = (strongest as usize * (rows - row) / rows) as u8;
+        let inset = corner_inset(r, row);
+        if w > 2 * inset { blend_hline(info, x + inset, y + row, w - 2 * inset, [255, 255, 255], alpha); }
     }
+}
+
+/// A one-pixel outline of a rounded rectangle, blended over what is there.
+fn rim(info: &BootInfo, x: usize, y: usize, w: usize, h: usize, r: usize, rgb: [u8; 3], alpha: u8) {
+    if w < 2 * r + 2 || h < 2 * r + 2 { return; }
+    blend_hline(info, x + r, y, w - 2 * r, rgb, alpha);
+    blend_hline(info, x + r, y + h - 1, w - 2 * r, rgb, alpha);
+    for row in r..h - r {
+        blend_pixel(info, x, y + row, rgb, alpha);
+        blend_pixel(info, x + w - 1, y + row, rgb, alpha);
+    }
+    for i in 0..=r {
+        let j = isqrt_u64((r * r - i * i) as u64) as usize;
+        for (a, b) in [(i, j), (j, i)] {
+            blend_pixel(info, x + r - a, y + r - b, rgb, alpha);
+            blend_pixel(info, x + w - 1 - r + a, y + r - b, rgb, alpha);
+            blend_pixel(info, x + r - a, y + h - 1 - r + b, rgb, alpha);
+            blend_pixel(info, x + w - 1 - r + a, y + h - 1 - r + b, rgb, alpha);
+        }
+    }
+}
+
+/// A frosted-glass surface: translucent, with a bright top light and a rim.
+fn glass_card(info: &BootInfo, x: usize, y: usize, w: usize, h: usize, r: usize, alpha: u8) {
+    rounded_rect(info, x, y, w, h, r, [255, 255, 255], alpha);
+    gloss(info, x + 1, y + 1, w - 2, r, h / 3, 34);
+    rim(info, x, y, w, h, r, [255, 255, 255], 170);
 }
 
 fn button(info: &BootInfo, x: usize, y: usize, w: usize, h: usize, label: &str,
           primary: bool, enabled: bool) {
-    let (fill, text) = match (primary, enabled) {
-        (_, false) => ([226, 229, 235], [150, 156, 168]),
-        (true, true) => (ACCENT, [255, 255, 255]),
-        (false, true) => ([238, 240, 244], INK),
+    let r = h / 2;
+    let text = match (primary, enabled) {
+        (_, false) => [138, 146, 168],
+        (true, true) => [255, 255, 255],
+        (false, true) => INK,
     };
-    rounded_rect(info, x, y, w, h, 4, if enabled && !primary { [196, 202, 212] } else { fill }, 255);
-    rounded_rect(info, x + 1, y + 1, w - 2, h - 2, 3, fill, 255);
+    match (primary, enabled) {
+        (true, true) => {
+            rounded_rect(info, x, y + 2, w, h, r, [30, 28, 120], 46);
+            rounded_rect(info, x, y, w, h, r, BRAND, 255);
+            gloss(info, x + 1, y + 1, w - 2, r, h * 6 / 10, 96);
+            rim(info, x, y, w, h, r, [255, 255, 255], 150);
+        }
+        (_, false) => {
+            rounded_rect(info, x, y, w, h, r, [255, 255, 255], 70);
+            rim(info, x, y, w, h, r, [255, 255, 255], 90);
+        }
+        (false, true) => {
+            rounded_rect(info, x, y, w, h, r, [255, 255, 255], 150);
+            gloss(info, x + 1, y + 1, w - 2, r, h / 2, 50);
+            rim(info, x, y, w, h, r, [255, 255, 255], 200);
+        }
+    }
     let tw = text_width(label, 1);
     draw_text(info, x + (w.saturating_sub(tw)) / 2, y + (h - 18) / 2, label, 1, text);
 }
 
 fn checkbox(info: &BootInfo, x: usize, y: usize, checked: bool, label: &str) {
-    rounded_rect(info, x, y + 2, 18, 18, 3, if checked { ACCENT } else { [118, 126, 142] }, 255);
-    if !checked {
-        rounded_rect(info, x + 1, y + 3, 16, 16, 2, [255, 255, 255], 255);
+    if checked {
+        rounded_rect(info, x, y + 1, 20, 20, 7, BRAND, 255);
+        gloss(info, x + 1, y + 2, 18, 7, 9, 90);
+        // Tick centred in the 20 px box.
+        for step in 0..4 { fill_rect(info, x + 5 + step, y + 11 + step, 2, 2, [255, 255, 255]); }
+        for step in 0..7 { fill_rect(info, x + 8 + step, y + 14 - step, 2, 2, [255, 255, 255]); }
     } else {
-        // Tick centred in the 18 px box (box centre x+9, y+11): x 4..15, y 7..15.
-        for step in 0..4 { fill_rect(info, x + 4 + step, y + 10 + step, 2, 2, [255, 255, 255]); }
-        for step in 0..7 { fill_rect(info, x + 7 + step, y + 13 - step, 2, 2, [255, 255, 255]); }
+        rounded_rect(info, x, y + 1, 20, 20, 7, [255, 255, 255], 170);
     }
-    draw_text(info, x + 28, y + 2, label, 1, INK);
+    rim(info, x, y + 1, 20, 20, 7, [255, 255, 255], 200);
+    draw_text(info, x + 30, y + 2, label, 1, INK);
 }
 
 fn field(info: &BootInfo, x: usize, y: usize, w: usize, label: &str, value: &str) {
     draw_text(info, x, y, label, 1, INK);
-    rounded_rect(info, x + 250, y - 6, w, 32, 3, [170, 178, 192], 255);
-    rounded_rect(info, x + 251, y - 5, w - 2, 30, 2, [255, 255, 255], 255);
-    draw_text(info, x + 262, y, value, 1, INK);
+    rounded_rect(info, x + 250, y - 6, w, 32, 12, [255, 255, 255], 165);
+    rim(info, x + 250, y - 6, w, 32, 12, [255, 255, 255], 210);
+    draw_text(info, x + 266, y, value, 1, INK);
     // Drop-down chevron.
     for step in 0..5 {
-        fill_rect(info, x + 250 + w - 26 + step, y + 6 + step, 2, 2, MUTED);
-        fill_rect(info, x + 250 + w - 16 - step, y + 6 + step, 2, 2, MUTED);
+        fill_rect(info, x + 250 + w - 28 + step, y + 6 + step, 2, 2, MUTED);
+        fill_rect(info, x + 250 + w - 18 - step, y + 6 + step, 2, 2, MUTED);
     }
 }
 
@@ -321,32 +380,47 @@ fn number(value: u32, out: &mut [u8; 12]) -> &str {
 /// Paints just the dialog (used for progress updates while installing).
 pub(crate) fn render_dialog(info: &BootInfo, setup: &Setup) {
     let (dx, dy, dw, dh) = dialog_rect(info);
-    // Repaint the backdrop under the shadow so repeated repaints never darken
-    // it, then a soft layered shadow, the window and its title bar.
-    backdrop(info, dx.saturating_sub(24), dy.saturating_sub(16), dw + 48, dh + 48);
-    for (grow, alpha) in [(22usize, 10u8), (16, 14), (10, 18), (5, 24)] {
-        rounded_rect(info, dx.saturating_sub(grow), (dy + 6).saturating_sub(grow),
-                     dw + 2 * grow, dh + 2 * grow, 8 + grow, [4, 6, 24], alpha);
-    }
-    rounded_rect(info, dx, dy, dw, dh, 8, [255, 255, 255], 255);
-    rounded_rect(info, dx, dy, dw, 40, 8, [243, 245, 249], 255);
-    fill_rect(info, dx, dy + 20, dw, 20, [243, 245, 249]);
-    fill_rect(info, dx, dy + 40, dw, 1, [222, 226, 233]);
-    draw_start_emblem_small(info, dx + 12, dy + 10);
-    draw_text(info, dx + 40, dy + 11, "AOS Setup", 1, INK);
-    if !matches!(setup.page, PAGE_INSTALLING | PAGE_RESTART) {
-        let cx = dx + dw - 23;
-        for step in 0..10 {
-            fill_rect(info, cx - 5 + step, dy + 15 + step, 1, 1, INK);
-            fill_rect(info, cx + 4 - step, dy + 15 + step, 1, 1, INK);
-        }
-    }
     let left = dx + 40;
     let top = dy + 72;
+    // While installing, only the progress card changes: it is opaque, so it
+    // repaints in place without redoing the glass.
+    if setup.page == PAGE_INSTALLING && LAST_PAGE.load(Ordering::Relaxed) == PAGE_INSTALLING {
+        installing_card(info, setup, left, top, dw - 80);
+        mark_dirty(left, top + 22, dw - 80, INSTALL_CARD_H);
+        return;
+    }
+    LAST_PAGE.store(setup.page, Ordering::Relaxed);
+    // Repaint the backdrop under the dialog so repeated repaints never darken
+    // it, a soft shadow, then the frosted-glass panel with its light and rim.
+    backdrop(info, dx.saturating_sub(40), dy.saturating_sub(30), dw + 80, dh + 90);
+    for (grow, alpha) in [(18usize, 6u8), (12, 8), (7, 10), (3, 12)] {
+        rounded_rect(info, dx.saturating_sub(grow), (dy + 10).saturating_sub(grow),
+                     dw + 2 * grow, dh + 2 * grow, 30 + grow, [10, 8, 50], alpha);
+    }
+    // Clear the shadow from under the panel, following its rounded corners.
+    for row in 0..dh {
+        let inset = corner_inset(30, row.min(dh - 1 - row));
+        backdrop(info, dx + inset, dy + row, dw - 2 * inset, 1);
+    }
+    frosted_glass_rounded_rect(info, dx, dy, dw, dh, 30, [238, 242, 255], 150, 10);
+    gloss(info, dx + 1, dy + 1, dw - 2, 30, dh * 45 / 100, 44);
+    rim(info, dx, dy, dw, dh, 30, [255, 255, 255], 200);
+    rim(info, dx + 1, dy + 1, dw - 2, dh - 2, 29, [255, 255, 255], 60);
+    // Header: the AOS emblem and name, then a round close button.
+    draw_start_emblem(info, dx + 22, dy + 10);
+    draw_text(info, dx + 72, dy + 20, "AOS Setup", 1, INK);
+    if !matches!(setup.page, PAGE_INSTALLING | PAGE_RESTART) {
+        let (cx, cy) = (dx + dw - 36, dy + 30);
+        circle(info, cx, cy, 14, [255, 255, 255], 120);
+        for step in 0..10 {
+            fill_rect(info, cx - 5 + step, cy - 5 + step, 1, 1, INK);
+            fill_rect(info, cx + 4 - step, cy - 5 + step, 1, 1, INK);
+        }
+    }
     match setup.page {
         PAGE_LANGUAGE => {
             draw_start_emblem(info, dx + (dw - 40) / 2, top - 6);
-            let title = "AOS Setup";
+            let title = "Welcome";
             draw_text(info, dx + (dw - text_width(title, 2)) / 2, top + 44, title, 2, INK);
             let fw = 300.min(dw.saturating_sub(330));
             field(info, left + 40, top + 120, fw, "Language to install:", "English (United Kingdom)");
@@ -363,15 +437,17 @@ pub(crate) fn render_dialog(info: &BootInfo, setup: &Setup) {
             let sub = "64-bit UEFI operating system";
             draw_text(info, dx + (dw - text_width(sub, 1)) / 2, dy + dh / 2 - 26, sub, 1, MUTED);
             let (ix, iy, iw, ih) = install_now_button(info);
-            rounded_rect(info, ix, iy, iw, ih, 6, ACCENT, 255);
+            rounded_rect(info, ix, iy + 3, iw, ih, ih / 2, [30, 28, 120], 50);
+            rounded_rect(info, ix, iy, iw, ih, ih / 2, BRAND, 255);
+            gloss(info, ix + 1, iy + 1, iw - 2, ih / 2, ih * 6 / 10, 100);
+            rim(info, ix, iy, iw, ih, ih / 2, [255, 255, 255], 160);
             let label = "Install now";
             draw_text(info, ix + (iw - text_width(label, 2)) / 2, iy + 10, label, 2, [255, 255, 255]);
             draw_text(info, left, dy + dh - 40, "Copyright (C) Talmeez Ahmad. Free software under the GNU GPL v3.", 1, MUTED);
         }
         PAGE_LICENSE => {
             draw_text(info, left, top - 12, "Applicable notices and license terms", 2, INK);
-            rounded_rect(info, left, top + 32, dw - 80, dh - 250, 4, [196, 202, 212], 255);
-            rounded_rect(info, left + 1, top + 33, dw - 82, dh - 252, 3, [250, 251, 253], 255);
+            glass_card(info, left, top + 32, dw - 80, dh - 250, 18, 150);
             let lines = [
                 "AOS",
                 "Copyright (C) Talmeez Ahmad",
@@ -396,15 +472,15 @@ pub(crate) fn render_dialog(info: &BootInfo, setup: &Setup) {
         PAGE_DISK => {
             draw_text(info, left, top - 12, "Where do you want to install AOS?", 2, INK);
             let tw = dw - 80;
-            rounded_rect(info, left, top + 32, tw, 160, 4, [196, 202, 212], 255);
-            rounded_rect(info, left + 1, top + 33, tw - 2, 158, 3, [255, 255, 255], 255);
+            glass_card(info, left, top + 32, tw, 160, 18, 150);
             draw_text(info, left + 16, top + 42, "Name", 1, MUTED);
             draw_text(info, left + tw - 360, top + 42, "Total size", 1, MUTED);
             draw_text(info, left + tw - 240, top + 42, "Free space", 1, MUTED);
             draw_text(info, left + tw - 110, top + 42, "Type", 1, MUTED);
-            fill_rect(info, left + 1, top + 68, tw - 2, 1, [228, 231, 237]);
+            blend_hline(info, left + 14, top + 68, tw - 28, [255, 255, 255], 200);
             if let Some(sectors) = setup.disk_sectors {
-                rounded_rect(info, left + 6, top + 74, tw - 12, 34, 3, [204, 228, 247], 255);
+                rounded_rect(info, left + 8, top + 74, tw - 16, 34, 12, BRAND, 70);
+                rim(info, left + 8, top + 74, tw - 16, 34, 12, [255, 255, 255], 160);
                 // A small disk glyph.
                 rounded_rect(info, left + 16, top + 82, 22, 18, 3, [110, 120, 140], 255);
                 fill_rect(info, left + 19, top + 94, 16, 2, [200, 206, 216]);
@@ -437,39 +513,9 @@ pub(crate) fn render_dialog(info: &BootInfo, setup: &Setup) {
         }
         PAGE_INSTALLING => {
             draw_text(info, left, top - 12, "Installing AOS", 2, INK);
-            draw_text(info, left, top + 30, "Status", 1, MUTED);
-            for (index, name) in STEPS.iter().enumerate() {
-                let y = top + 64 + index * 34;
-                let colour = if index <= setup.step { INK } else { [150, 156, 168] };
-                if index < setup.step {
-                    // Green tick.
-                    for step in 0..5 { fill_rect(info, left + 2 + step, y + 8 + step, 2, 2, [16, 124, 16]); }
-                    for step in 0..9 { fill_rect(info, left + 6 + step, y + 12 - step, 2, 2, [16, 124, 16]); }
-                }
-                draw_text(info, left + 28, y, name, 1, colour);
-                if index == setup.step {
-                    let mut text = [0u8; 12];
-                    let shown = number(setup.step_percent.min(100), &mut text);
-                    let x = left + 28 + text_width(name, 1) + 8;
-                    draw_text(info, x, y, "(", 1, colour);
-                    let x = x + text_width("(", 1);
-                    draw_text(info, x, y, shown, 1, colour);
-                    let x = x + text_width(shown, 1);
-                    draw_text(info, x, y, "%)", 1, colour);
-                }
-            }
-            draw_text(info, left, dy + dh - 92,
+            installing_card(info, setup, left, top, dw - 80);
+            draw_text(info, left, dy + dh - 70,
                       "AOS will restart when installation finishes.", 1, MUTED);
-            // Windows-style two-stage strip along the bottom.
-            let sy = dy + dh - 46;
-            fill_rect(info, dx + 1, sy - 10, dw - 2, 1, [228, 231, 237]);
-            let half = (dw - 80) / 2;
-            fill_rect(info, left, sy, half - 8, 6, ACCENT);
-            fill_rect(info, left + half, sy, half, 6, [220, 224, 232]);
-            let overall = (setup.step as u32 * 100 + setup.step_percent.min(100)) / 5;
-            fill_rect(info, left + half, sy, half * overall as usize / 100, 6, ACCENT);
-            draw_text(info, left, sy + 12, "1  Collecting information", 1, MUTED);
-            draw_text(info, left + half, sy + 12, "2  Installing AOS", 1, INK);
         }
         PAGE_RESTART => {
             draw_text(info, left, top - 12, "AOS needs to restart to continue", 2, INK);
@@ -480,9 +526,9 @@ pub(crate) fn render_dialog(info: &BootInfo, setup: &Setup) {
             draw_text(info, x, top + 40, n, 1, INK);
             draw_text(info, x + text_width(n, 1) + text_width(" ", 1), top + 40, "seconds", 1, INK);
             let bw = dw - 80;
-            fill_rect(info, left, top + 76, bw, 6, [220, 224, 232]);
+            rounded_rect(info, left, top + 74, bw, 10, 5, [255, 255, 255], 150);
             let done = (10 - setup.seconds_left.min(10)) as usize;
-            fill_rect(info, left, top + 76, bw * done / 10, 6, ACCENT);
+            if done > 0 { rounded_rect(info, left, top + 74, (bw * done / 10).max(10), 10, 5, BRAND, 255); }
             draw_text(info, left, top + 110,
                       "AOS was installed. Remove the installation media before AOS starts.", 1, MUTED);
             let (bx, by, bw, bh) = next_button(info);
@@ -497,7 +543,7 @@ pub(crate) fn render_dialog(info: &BootInfo, setup: &Setup) {
             button(info, bx, by, bw, bh, "Close", true, true);
         }
     }
-    mark_dirty(dx.saturating_sub(24), dy.saturating_sub(16), dw + 48, dh + 48);
+    mark_dirty(dx.saturating_sub(40), dy.saturating_sub(30), dw + 80, dh + 90);
 }
 
 fn footer(info: &BootInfo, setup: &Setup, label: &str, enabled: bool) {
@@ -508,9 +554,45 @@ fn footer(info: &BootInfo, setup: &Setup, label: &str, enabled: bool) {
     button(info, bx, by, bw, bh, label, true, enabled);
 }
 
-fn draw_start_emblem_small(info: &BootInfo, x: usize, y: usize) {
-    rounded_rect(info, x, y, 20, 20, 5, [24, 32, 52], 255);
-    draw_text(info, x + 5, y + 1, "A", 1, [80, 170, 255]);
+const INSTALL_CARD_H: usize = 250;
+
+/// The installation steps and the overall progress, on an opaque card.
+fn installing_card(info: &BootInfo, setup: &Setup, left: usize, top: usize, width: usize) {
+    let cy = top + 22;
+    rounded_rect(info, left, cy, width, INSTALL_CARD_H, 20, [248, 250, 255], 255);
+    gloss(info, left + 1, cy + 1, width - 2, 20, 60, 40);
+    rim(info, left, cy, width, INSTALL_CARD_H, 20, [255, 255, 255], 255);
+    for (index, name) in STEPS.iter().enumerate() {
+        let y = cy + 20 + index * 34;
+        let colour = if index <= setup.step { INK } else { [150, 156, 176] };
+        if index < setup.step {
+            for step in 0..5 { fill_rect(info, left + 24 + step, y + 8 + step, 2, 2, [22, 150, 90]); }
+            for step in 0..9 { fill_rect(info, left + 28 + step, y + 12 - step, 2, 2, [22, 150, 90]); }
+        } else if index == setup.step {
+            circle(info, left + 32, y + 10, 5, BRAND, 255);
+        }
+        draw_text(info, left + 52, y, name, 1, colour);
+        if index == setup.step {
+            let mut text = [0u8; 12];
+            let shown = number(setup.step_percent.min(100), &mut text);
+            let x = left + 52 + text_width(name, 1) + 8;
+            draw_text(info, x, y, "(", 1, colour);
+            let x = x + text_width("(", 1);
+            draw_text(info, x, y, shown, 1, colour);
+            let x = x + text_width(shown, 1);
+            draw_text(info, x, y, "%)", 1, colour);
+        }
+    }
+    // Overall progress.
+    let bar_y = cy + INSTALL_CARD_H - 40;
+    let bar_w = width - 48;
+    let overall = ((setup.step as u32 * 100 + setup.step_percent.min(100)) / STEPS.len() as u32).min(100);
+    rounded_rect(info, left + 24, bar_y, bar_w, 12, 6, [214, 220, 240], 255);
+    let filled = bar_w * overall as usize / 100;
+    if filled > 0 {
+        rounded_rect(info, left + 24, bar_y, filled.max(12), 12, 6, BRAND, 255);
+        gloss(info, left + 25, bar_y + 1, filled.max(12) - 2, 6, 5, 90);
+    }
 }
 
 /// Writes the disk. `progress` repaints after each step/percent change. This

@@ -177,9 +177,13 @@ a 64 MB disk (FAT16); `AOS_SETUP_DISK_MB=4096` installs onto 4 GB (FAT32), and
 `AOS_WAIT_SCALE` stretches its waits when QEMU on Windows delivers few timer
 ticks.
 
-**Files** has a navigation pane with Home and This PC: the AOS drive
-(`AOS (C:)`, or `AOS Live (RAM)` in the live session) with a bar and the free
-and total space of its FAT12 volume.
+**Files** is a file browser. Its navigation pane lists Home, the folders in it and
+This PC: the AOS drive (`AOS (C:)`, or `AOS Live (RAM)` in the live session) with a
+bar and its free and total space. The toolbar has Back, a path
+(`Home / DOCS / ...`), **+ New folder** (Ctrl+N) and **Delete** (the Delete key:
+press it twice, the first press asks; only empty folders can be deleted). The list
+shows name, type and size, and a status bar shows the item count and the selected
+item. Text files open in a viewer.
 
 **System Health** shows, refreshed every second: processor load (the share of
 time AOS was not halted waiting for input), memory in use (what the loader
@@ -233,8 +237,7 @@ with electric blue lightning and a matching emblem in the menu header.
 
 Use Left/Right to select a taskbar app and Enter to open it. Clicking its
 active taskbar button minimizes the window; clicking again restores it.
-Files uses Up/Down. Esc returns to Files. Files can browse the FAT12 root and the
-example `DOCS` folder. Terminal currently supports `help`, `dir`, `type NAME`,
+Files uses Up/Down. Esc goes up a folder. Files browses every folder of the volume. Terminal currently supports `help`, `dir`, `type NAME`,
 `ver` and `mem`. ADisk lists the disk, its partitions, the unallocated space
 and the AOS volume's used and free space (it only reads the partition table).
 

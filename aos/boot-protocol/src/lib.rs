@@ -2,7 +2,7 @@
 
 pub mod emblem;
 
-pub const BOOT_INFO_VERSION: u32 = 4;
+pub const BOOT_INFO_VERSION: u32 = 5;
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -33,4 +33,7 @@ pub struct BootInfo {
     /// stick or an optical disc): AOS then runs live and leaves the internal
     /// disk alone until Setup installs onto it.
     pub install_media: u32,
+    /// Physical address of the ACPI RSDP (0 if the firmware gave none), so the
+    /// kernel can power the machine off through ACPI.
+    pub rsdp: usize,
 }

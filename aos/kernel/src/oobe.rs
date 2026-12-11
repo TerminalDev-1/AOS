@@ -479,6 +479,11 @@ fn render_hi(info: &BootInfo, oobe: &Oobe) {
 }
 
 /// "Working on updates": shown while an update finishes after a restart.
+/// The Shutting down screen.
+pub(crate) fn shutting_down(info: &BootInfo, now: u64) {
+    full_screen(info, now, "Shutting down", "", "", None);
+}
+
 pub(crate) fn working_on_updates(info: &BootInfo, percent: u32) {
     let mut line = [0u8; 24];
     let mut n = 0;
@@ -509,15 +514,7 @@ fn render_devices(info: &BootInfo, oobe: &Oobe) {
     }
     line[n] = b'%'; n += 1;
     let percent_text = core::str::from_utf8(&line[..n]).unwrap_or("");
-    let mut current = [0u8; 64];
-    let detail: &str = if oobe.driver_step < total {
-        let name = drivers::INSTALLABLE[oobe.driver_step].1.as_bytes();
-        current[..11].copy_from_slice(b"Installing ");
-        current[11..11 + name.len()].copy_from_slice(name);
-        core::str::from_utf8(&current[..11 + name.len()]).unwrap_or("")
-    } else {
-        "Your devices are ready"
-    };
+    let detail: &str = if oobe.driver_step < total { "Installing drivers" } else { "Your devices are ready" };
     full_screen(info, now, "Getting devices ready", percent_text, detail, Some(percent as u32));
 }
 
@@ -604,4 +601,106 @@ fn full_screen(info: &BootInfo, now: u64, message: &str, sub: &str, detail: &str
         circle(info, (sx as i32 + dx) as usize, (sy as i32 + dy) as usize, 4, [255, 255, 255], 255);
     }
     mark_dirty(sx - 40, sy - 40, 80, 80);
+}
+
+// ------------------------------------------------------------ regional time
+
+fn is_leap(year: i32) -> bool { (year % 4 == 0 && year % 100 != 0) || year % 400 == 0 }
+
+fn month_days(year: i32, month: i32) -> i32 {
+    match month { 1 | 3 | 5 | 7 | 8 | 10 | 12 => 31, 4 | 6 | 9 | 11 => 30,
+                  _ => if is_leap(year) { 29 } else { 28 } }
+}
+
+/// Days since 1970-01-01 for a calendar date.
+fn days_from_civil(year: i32, month: i32, day: i32) -> i64 {
+    let y = (if month <= 2 { year - 1 } else { year }) as i64;
+    let era = y.div_euclid(400);
+    let yoe = y - era * 400;
+    let mp = ((month + 9) % 12) as i64;
+    let doy = (153 * mp + 2) / 5 + day as i64 - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146097 + doe - 719468
+}
+
+fn civil_from_days(days: i64) -> (i32, i32, i32) {
+    let z = days + 719468;
+    let era = z.div_euclid(146097);
+    let doe = z - era * 146097;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = (doy - (153 * mp + 2) / 5 + 1) as i32;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 } as i32;
+    let year = (yoe + era * 400) as i32 + if month <= 2 { 1 } else { 0 };
+    (year, month, day)
+}
+
+/// The nth (1-based) Sunday of a month, or the last one with `nth = 0`.
+fn sunday(year: i32, month: i32, nth: i32) -> i32 {
+    let weekday = |d: i32| (days_from_civil(year, month, d) + 4).rem_euclid(7) as i32; // 0 = Sunday
+    if nth == 0 {
+        let last = month_days(year, month);
+        last - weekday(last)
+    } else {
+        let first = 1 + (7 - weekday(1)) % 7;
+        first + (nth - 1) * 7
+    }
+}
+
+/// The region's offset from UTC, in minutes, including daylight saving time
+/// (the rules in force: the EU, North America and south-east Australia).
+fn region_offset_minutes(region: usize, utc_minutes: i64, year: i32) -> i64 {
+    // `utc_minutes` counts minutes since the start of the year's day 0 in UTC.
+    let at = |month: i32, day: i32, hour: i64| -> i64 {
+        (days_from_civil(year, month, day) - days_from_civil(year, 1, 1)) * 1440 + hour * 60
+    };
+    let eu = || utc_minutes >= at(3, sunday(year, 3, 0), 1) && utc_minutes < at(10, sunday(year, 10, 0), 1);
+    match REGION_ZONES[region.min(REGIONS.len() - 1)] {
+        Zone::Eu(base) => base * 60 + if eu() { 60 } else { 0 },
+        // Second Sunday of March 02:00 local standard to first Sunday of November 02:00 local daylight.
+        Zone::Us(base) => {
+            let start = at(3, sunday(year, 3, 2), 2) - base * 60;
+            let end = at(11, sunday(year, 11, 1), 2) - (base + 1) * 60;
+            base * 60 + if utc_minutes >= start && utc_minutes < end { 60 } else { 0 }
+        }
+        // First Sunday of October 02:00 standard to first Sunday of April 03:00 daylight.
+        Zone::Au(base) => {
+            let start = at(10, sunday(year, 10, 1), 2) - base * 60;
+            let end = at(4, sunday(year, 4, 1), 3) - (base + 1) * 60;
+            base * 60 + if utc_minutes >= start || utc_minutes < end { 60 } else { 0 }
+        }
+        Zone::Fixed(minutes) => minutes,
+    }
+}
+
+enum Zone { Eu(i64), Us(i64), Au(i64), Fixed(i64) }
+
+/// Time zone of each entry of REGIONS (the most populous zone of the country).
+const REGION_ZONES: [Zone; 8] = [
+    Zone::Eu(0),          // United Kingdom: GMT / BST
+    Zone::Us(-5),         // United States: Eastern
+    Zone::Us(-5),         // Canada: Eastern
+    Zone::Au(10),         // Australia: Sydney
+    Zone::Eu(0),          // Ireland: GMT / IST
+    Zone::Fixed(330),     // India: UTC+5:30
+    Zone::Fixed(300),     // Pakistan: UTC+5
+    Zone::Eu(1),          // Germany: CET / CEST
+];
+
+/// Converts the real-time clock's reading (UTC: hour, minute, day, month,
+/// two-digit year) into the time in the selected region.
+pub(crate) fn local_time(utc: (u8, u8, u8, u8, u8)) -> (u8, u8, u8, u8, u8) {
+    let (hour, minute, day, month, yy) = utc;
+    let year = 2000 + yy as i32;
+    if !(1..=12).contains(&month) || day == 0 || day > 31 { return utc; }
+    let today = days_from_civil(year, month as i32, day as i32);
+    let in_year = (today - days_from_civil(year, 1, 1)) * 1440 + hour as i64 * 60 + minute as i64;
+    let region = if profile().set { profile().region } else { 0 };
+    let shifted = today * 1440 + hour as i64 * 60 + minute as i64
+        + region_offset_minutes(region, in_year, year);
+    let days = shifted.div_euclid(1440);
+    let of_day = shifted.rem_euclid(1440);
+    let (y, m, d) = civil_from_days(days);
+    ((of_day / 60) as u8, (of_day % 60) as u8, d as u8, m as u8, (y - 2000).rem_euclid(100) as u8)
 }

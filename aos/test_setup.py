@@ -168,7 +168,7 @@ def main():
 
     root_chunk = cluster_data(root_cluster, 4096) if fat32 else volume_read(root_at, root_entries * 32)
     root = {name: (attrs, cluster, size) for name, attrs, cluster, size in entries(root_chunk)}
-    assert "README  TXT" in root and "HELLO   AIS" in root and "DOCS       " in root, \
+    assert "README  TXT" in root and "DOCS       " in root, \
         f"starter files missing from the new volume: {sorted(root)}"
     attrs, cluster, size = root["README  TXT"]
     assert cluster_data(cluster, size).startswith(b"AOS\r\n===\r\n"), "README.TXT was not copied"
@@ -237,8 +237,8 @@ def main():
             assert b"AOS driver installed: " + driver in log, driver
         time.sleep(.5)
         m.screenshot(str(OUT / "oobe-region-preview.png"))
-        m.key("down")                       # United States
-        m.key("up")                         # back to United Kingdom
+        for _ in range(5):
+            m.key("down")                   # United States ... India (UTC+5:30)
         m.key("ret")
         time.sleep(.4)
         m.key("backspace")
@@ -280,7 +280,7 @@ def main():
         cluster, size = root_now[name]
         return cluster_data(cluster, size)[:size]
 
-    assert root_file("SETTINGSCFG") == b"user=Talmeez Ahmad\ndevice=AOS-TEST\nregion=United Kingdom\nrole=administrator\n", \
+    assert root_file("SETTINGSCFG") == b"user=Talmeez Ahmad\ndevice=AOS-TEST\nregion=India\nrole=administrator\n", \
         "OOBE answers were not saved to SETTINGS.CFG"
     assert root_file("DRIVERS CFG") == b"ps2mouse\nabsolutepointer\nclock\nbridge\n", "DRIVERS.CFG was not saved"
     first_cluster, _, installed_loader = esp_loader(disk)
@@ -305,6 +305,14 @@ def main():
         time.sleep(.5)
         m.screenshot(str(OUT / "signin-welcome-preview.png"))
         wait_log(b"AOS signed in", timeout=30)
+        # The clock follows the chosen region: India is UTC+5:30 all year.
+        wait_log(b"AOS local time ")
+        stamp = serial.read_bytes().split(b"AOS local time ")[-1][:5].decode()
+        expected = time.gmtime(time.time() + 5.5 * 3600)
+        shown = int(stamp[:2]) * 60 + int(stamp[3:5])
+        want = expected.tm_hour * 60 + expected.tm_min
+        assert min(abs(shown - want), 1440 - abs(shown - want)) <= 3, \
+            f"the clock shows {stamp} but India is {expected.tm_hour:02}:{expected.tm_min:02}"
         time.sleep(.5)
         m.key("meta_l")
         wait_log(b"AOS Start menu opened")

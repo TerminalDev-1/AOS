@@ -421,6 +421,12 @@ fn main() -> Status {
         loader_image_size: installer_size,
         kernel_source,
         install_media: from_install_media() as u32,
+        rsdp: uefi::system::with_config_table(|tables| {
+            let find = |guid| tables.iter().find(|t| t.guid == guid).map(|t| t.address as usize);
+            find(uefi::table::cfg::ConfigTableEntry::ACPI2_GUID)
+                .or_else(|| find(uefi::table::cfg::ConfigTableEntry::ACPI_GUID))
+                .unwrap_or(0)
+        }),
     };
     drop(framebuffer);
     drop(graphics);

@@ -2,20 +2,24 @@
 
 This repository contains one operating system: **AOS**, a 64-bit x86-64 UEFI
 system. The former 16-bit BIOS edition has been removed. Do not describe the
-current system as DOS or claim that it runs old 8086 `.AIS` binaries.
+current system as DOS or claim that it runs old 8086 binaries.
 
 The source lives in `aos/`. The UEFI loader embeds a native FAT12 seed, exits
 boot services and starts the freestanding Rust kernel. The kernel draws its
 desktop to the UEFI graphics framebuffer, handles timer, keyboard and mouse
-input, and offers Files, Write, Terminal, ADisk, System Health, Update and
+input, and offers Files (a file browser: path, New folder, Delete), Write, Terminal, ADisk,
+System Health, Update and
 (in the live ISO) the full-screen AOS Setup installer, followed on the first
 boot of an installed disk by a full-screen OOBE that installs the drivers
 beyond the basic set and asks for region, device name and user; later boots
 open on a Welcome sign-in screen for that administrator account. The loader shows the AOS
 emblem with a white spinner and boots a newer `KERNEL.ELF` installed by
-AOS Update from the data volume; updates come from `updates/` in this
-repository through the host bridge in `aos/bridge.py`. The ring-3 `.AIS` runtime (`docs/AIS-PROGRAMMING.md`) is kept but unreachable:
-the Programs app was removed on 2026-12-11 and programs are to be redesigned.
+AOS Update from the data volume (boot protocol version 5 also carries the ACPI RSDP, which
+Shut Down uses to power off; the taskbar clock shows the OOBE region's local time, the
+hardware clock being read as UTC); updates come from `updates/` in this
+repository through the host bridge in `aos/bridge.py`. The `.AIS` file type was removed on 2026-12-11 (no format, no seed file, no
+launching); the ring-3 scaffolding in `user.rs` is kept but unreachable until
+programs are redesigned.
 A kernel started from installation media (USB stick or disc, detected by the
 loader from its device path) runs live from RAM and refuses raw disk writes
 unless AOS Setup is installing, so the internal disk is only changed by Install AOS. The automated tests run in QEMU

@@ -11,7 +11,7 @@ import time
 from pathlib import Path
 
 from run import OUT, find_qemu, media_args, prepare
-from apps import install_demo_folder, install_hello
+from apps import install_demo_folder
 from install import build_boot_image
 from publish_update import publish
 from bridge import UpdateFeed, serve as serve_bridge
@@ -35,7 +35,6 @@ def main():
 
     data_image = OUT / "update-data.img"
     shutil.copy2(OUT / "seed.img", data_image)
-    install_hello(data_image)
     install_demo_folder(data_image)
     boot_image = build_boot_image(OUT / "esp" / "EFI" / "BOOT" / "BOOTX64.EFI",
                                   OUT / "update-boot.img", data_image)

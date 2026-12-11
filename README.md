@@ -2,19 +2,19 @@
 
 AOS is an experimental 64-bit x86-64 operating system that boots through UEFI.
 It has a freestanding Rust kernel and a full-colour desktop with AOS's own
-purple/blue wallpaper, rounded light windows, an application taskbar and a
-searchable Start menu. It supports keyboard and mouse input, FAT12, FAT16 and FAT32
+purple/blue wallpaper (with a giant glass A), rounded light windows, a black
+Mac-style cursor, an application taskbar and a searchable Start menu. It supports keyboard and mouse input, FAT12, FAT16 and FAT32
 filesystems (Setup creates a FAT32 volume on big disks), Files, the Write document app, Terminal, ADisk (disks and partitions), System Health, AOS
 Update and the AOS Setup installer. Installed AOS signs in on a Welcome screen
-with the account the OOBE created, which is the device's administrator. The ring-3 `.AIS` runtime is in the kernel, but nothing launches programs now: the
-Programs app was removed and program support is being redesigned.
+with the account the OOBE created, which is the device's administrator. There is no program format: the `.AIS` type was removed and program support is being redesigned.
 
 AOS boots to a black screen with the AOS emblem (a white A with a blue
 lightning bolt) fading in above a Windows 11 style spinner of white dots. The
 desktop starts empty, over a wallpaper of glowing silk strands on an
-indigo-to-blue gradient. **AOS Setup** (Start → Install AOS, in the live ISO) is a
-full-screen installer in the style of Windows Setup that partitions a blank
-disk and installs AOS onto it. An installed AOS starts with only its basic
+indigo-to-blue gradient with a giant translucent A. **AOS Setup** (Start → Install AOS,
+in the live ISO) is a full-screen installer on frosted glass that partitions a blank
+disk and installs AOS onto it. Shut Down shows a Shutting down screen and powers the
+machine off through ACPI. An installed AOS starts with only its basic
 drivers; its first boot runs the **OOBE**, which installs the rest
 ("Getting devices ready"), asks for your region, a device name and your name,
 checks for updates and greets you before the desktop. **AOS Update** checks
@@ -53,8 +53,7 @@ python aos/run.py
 
 The build produces `aos/out/aos.iso`. See
 [BUILDING.md](BUILDING.md) for run modes, [the architecture notes](docs/ARCHITECTURE.md)
-for implementation details, and [AIS programming](docs/AIS-PROGRAMMING.md)
-for native applications.
+for implementation details.
 
 AOS is tested in QEMU with EDK2 firmware. Real hardware is untested. Its
 desktop still uses a software renderer, and its application ABI is small and

@@ -214,12 +214,12 @@ fn compositor_present(info: &BootInfo, mouse: Option<&Mouse>) {
 }
 
 const CURSOR_WIDTH: usize = 24;
-const CURSOR_HEIGHT: usize = 30;
+const CURSOR_HEIGHT: usize = 32;
 const CURSOR_PIXELS: usize = CURSOR_WIDTH * CURSOR_HEIGHT;
+// A black arrow with a thin white edge and a soft shadow. The outline is the
+// white edge; the black body is the outline shrunk by about a pixel.
 const CURSOR_OUTLINE: [(i32, i32); 7] =
-    [(1, 1), (1, 21), (6, 17), (11, 26), (15, 24), (10, 16), (21, 16)];
-const CURSOR_INTERIOR: [(i32, i32); 7] =
-    [(3, 4), (3, 18), (7, 14), (12, 23), (13, 22), (8, 14), (17, 14)];
+    [(1, 1), (1, 24), (6, 19), (9, 28), (15, 26), (12, 18), (19, 18)];
 
 #[derive(Clone, Copy)]
 struct CursorInk { shadow: u8, outline: u8, interior: u8 }
@@ -259,6 +259,23 @@ fn cursor_coverage(x: usize, y: usize, shape: &[(i32, i32)],
     (covered * 255 / 16) as u8
 }
 
+/// Coverage of the shape shrunk by 1.25 pixels all round (a sample counts
+/// only if the shape also contains the eight points around it).
+fn cursor_body_coverage(x: usize, y: usize, shape: &[(i32, i32)]) -> u8 {
+    const AROUND: [(i32, i32); 8] = [(5, 0), (-5, 0), (0, 5), (0, -5), (4, 4), (-4, 4), (4, -4), (-4, -4)];
+    let mut covered = 0u16;
+    for sy in 0..4 {
+        for sx in 0..4 {
+            let (px, py) = ((x * 4 + sx) as i32, (y * 4 + sy) as i32);
+            if cursor_contains(px, py, shape, 0, 0)
+                && AROUND.iter().all(|&(dx, dy)| cursor_contains(px + dx, py + dy, shape, 0, 0)) {
+                covered += 1;
+            }
+        }
+    }
+    (covered * 255 / 16) as u8
+}
+
 /// Set while a full-screen moment (the OOBE greeting) hides the pointer.
 static CURSOR_HIDDEN: AtomicBool = AtomicBool::new(false);
 
@@ -280,7 +297,7 @@ impl Mouse {
                 ink[row * CURSOR_WIDTH + col] = CursorInk {
                     shadow: cursor_coverage(col, row, &CURSOR_OUTLINE, 1, 2) / 3,
                     outline: cursor_coverage(col, row, &CURSOR_OUTLINE, 0, 0),
-                    interior: cursor_coverage(col, row, &CURSOR_INTERIOR, 0, 0),
+                    interior: cursor_body_coverage(col, row, &CURSOR_OUTLINE),
                 };
             }
         }
@@ -320,7 +337,7 @@ impl Mouse {
         let max_h = CURSOR_HEIGHT.min(info.height.saturating_sub(self.y));
         if max_w == 0 || max_h == 0 { return; }
         let mut row_buf = [0u32; CURSOR_WIDTH];
-        let dark = if info.pixel_format == 1 { [58u16, 39, 28] } else { [28u16, 39, 58] };
+        let (edge, body) = ([255u16; 3], [14u16, 14, 18]);
         for row in 0..max_h {
             let sy = self.y + row;
             let src_row = sy * info.width + self.x;
@@ -344,16 +361,16 @@ impl Mouse {
                 if ink.outline != 0 {
                     let a = ink.outline as u16;
                     let inv = 255 - a;
-                    c0 = (c0 * inv + dark[0] * a) / 255;
-                    c1 = (c1 * inv + dark[1] * a) / 255;
-                    c2 = (c2 * inv + dark[2] * a) / 255;
+                    c0 = (c0 * inv + edge[0] * a) / 255;
+                    c1 = (c1 * inv + edge[1] * a) / 255;
+                    c2 = (c2 * inv + edge[2] * a) / 255;
                 }
                 if ink.interior != 0 {
                     let a = ink.interior as u16;
                     let inv = 255 - a;
-                    c0 = (c0 * inv + 255 * a) / 255;
-                    c1 = (c1 * inv + 255 * a) / 255;
-                    c2 = (c2 * inv + 255 * a) / 255;
+                    c0 = (c0 * inv + body[0] * a) / 255;
+                    c1 = (c1 * inv + body[1] * a) / 255;
+                    c2 = (c2 * inv + body[2] * a) / 255;
                 }
                 row_buf[col] = (c0 as u32) | ((c1 as u32) << 8) | ((c2 as u32) << 16);
             }
@@ -557,7 +574,11 @@ pub extern "sysv64" fn kernel_main(info_ptr: *const BootInfo) -> ! {
     unsafe { asm!("cli") };
     let info = unsafe { &*info_ptr };
     serial_init();
-    if info.version != boot_protocol::BOOT_INFO_VERSION {
+    // A loader one protocol version older (installed before this kernel) still
+    // boots it: it just has no ACPI pointer, so Shut Down falls back to the
+    // emulator ports until AOS Update replaces the loader.
+    if info.version != boot_protocol::BOOT_INFO_VERSION
+        && info.version + 1 != boot_protocol::BOOT_INFO_VERSION {
         serial_write(b"AOS boot protocol mismatch\r\n");
         loop { core::hint::spin_loop(); }
     }
@@ -592,8 +613,8 @@ pub extern "sysv64" fn kernel_main(info_ptr: *const BootInfo) -> ! {
         _ => None,
     };
     if let Some(runtime) = user_runtime.as_ref() {
-        serial_write(b"Ring 3 AIS64 runtime installed\r\n");
-        serial_write(b"AIS64 separate page tables at 0x");
+        serial_write(b"Ring 3 runtime installed\r\n");
+        serial_write(b"Ring 3 separate page tables at 0x");
         serial_hex(runtime.page_tables());
         serial_write(b"\r\n");
     }
@@ -1069,7 +1090,7 @@ pub extern "sysv64" fn kernel_main(info_ptr: *const BootInfo) -> ! {
                                 let py = sy + sh - 154;
                                 if mouse.x >= px && mouse.x < px + 180
                                     && mouse.y >= py + 8 && mouse.y < py + 44 {
-                                    system_power_off();
+                                    system_power_off(info);
                                 } else if mouse.x >= px && mouse.x < px + 180
                                     && mouse.y >= py + 48 && mouse.y < py + 84 {
                                     system_restart();
@@ -1176,28 +1197,64 @@ pub extern "sysv64" fn kernel_main(info_ptr: *const BootInfo) -> ! {
                         // opened text file uses the whole window.
                         let side = if opened_file.is_some() { 0 } else { files_sidebar_width(window_w) };
                         let (wx, ww) = (window_x + side, window_w - side);
+                        let in_toolbar = mouse.y >= wy + 60 && mouse.y < wy + 88;
+                        let (folders, folder_count) = files_root_folders(disk);
+                        let sidebar_row = if side > 0 && mouse.x >= window_x + 12 && mouse.x < wx - 8
+                            && mouse.y >= wy + 94 && mouse.y < wy + 94 + folder_count as usize * 28 {
+                            Some((mouse.y - (wy + 94)) / 28)
+                        } else { None };
+                        let ((new_x, new_w), (del_x, del_w)) = files_buttons(wx, ww);
                         if side > 0 && mouse.x >= window_x + 12 && mouse.x < wx - 8
                             && mouse.y >= wy + 62 && mouse.y < wy + 92 {
                             directory_depth = 0;
                             current_directory = 0;
                             file_selection = 0;
+                            files_home();
                             render_file_listing(info, disk, file_selection, current_directory);
                             serial_write(b"AOS Files opened Home\r\n");
-                        } else if mouse.y >= wy + 60 && mouse.y < wy + 88 && mouse.x >= wx + 22 && mouse.x < wx + 94 {
+                        } else if let Some(row) = sidebar_row {
+                            let folder = folders[row];
+                            directory_stack[0] = 0;
+                            directory_depth = 1;
+                            current_directory = folder.first_cluster;
+                            file_selection = 0;
+                            files_home();
+                            files_enter(&folder.name);
+                            render_file_listing(info, disk, file_selection, current_directory);
+                            serial_write(b"AOS folder opened\r\n");
+                        } else if in_toolbar && opened_file.is_none() && mouse.x >= new_x && mouse.x < new_x + new_w {
+                            if let Some(root) = disk {
+                                match files_new_folder(root, current_directory) {
+                                    Some(index) => {
+                                        file_selection = index;
+                                        files_note_set(NOTE_CREATED, current_directory, file_selection);
+                                        serial_write(b"AOS folder created\r\n");
+                                    }
+                                    None => files_note_set(NOTE_FAILED, current_directory, file_selection),
+                                }
+                                render_file_listing(info, disk, file_selection, current_directory);
+                            }
+                        } else if in_toolbar && opened_file.is_none() && mouse.x >= del_x && mouse.x < del_x + del_w {
+                            if let Some(root) = disk {
+                                files_delete(root, current_directory, &mut file_selection);
+                                render_file_listing(info, disk, file_selection, current_directory);
+                            }
+                        } else if in_toolbar && mouse.x >= wx + 22 && mouse.x < wx + 94 {
                             if opened_file.take().is_some() {
                                 render_file_listing(info, disk, file_selection, current_directory);
                             } else if directory_depth > 0 {
                                 directory_depth -= 1;
+                                files_leave();
                                 current_directory = directory_stack[directory_depth];
                                 file_selection = 0;
                                 render_file_listing(info, disk, file_selection, current_directory);
                             }
                         } else if opened_file.is_none()
                             && mouse.x >= wx + 22 && mouse.x < wx + ww - 22
-                            && mouse.y >= wy + 120 && mouse.y < wy + wh - 24
+                            && mouse.y >= wy + 120 && mouse.y < wy + 120 + files_rows(wh) * 34
                         {
                             let row = (mouse.y - (wy + 120)) / 34;
-                            let scroll = file_selection.saturating_sub(7);
+                            let scroll = files_first(file_selection, files_rows(wh));
                             let count = disk.map_or(0, |root| directory_count(root, current_directory));
                             let clicked = scroll + row;
                             if clicked < count {
@@ -1210,6 +1267,7 @@ pub extern "sysv64" fn kernel_main(info_ptr: *const BootInfo) -> ! {
                                             && directory_depth < directory_stack.len() {
                                             directory_stack[directory_depth] = current_directory;
                                             directory_depth += 1;
+                                            files_enter(&file.name);
                                             current_directory = file.first_cluster;
                                             file_selection = 0;
                                             render_file_listing(info, disk, file_selection, current_directory);
@@ -1407,7 +1465,7 @@ pub extern "sysv64" fn kernel_main(info_ptr: *const BootInfo) -> ! {
                         } else if cmd == b"reboot" {
                             system_restart();
                         } else if cmd == b"poweroff" || cmd == b"shutdown" {
-                            system_power_off();
+                            system_power_off(info);
                         } else {
                             let mut cmd_out = [0u8; 768];
                             let out_len = if terminal_length == 0 {
@@ -1460,6 +1518,26 @@ pub extern "sysv64" fn kernel_main(info_ptr: *const BootInfo) -> ! {
                         file_selection = (file_selection + 1).min(count.saturating_sub(1));
                         render_file_listing(info, disk, file_selection, current_directory);
                     }
+                    0x31 if ctrl && active == 0 && opened_file.is_none() => {
+                        // Ctrl+N: a new folder here.
+                        if let Some(root) = disk {
+                            match files_new_folder(root, current_directory) {
+                                Some(index) => {
+                                    file_selection = index;
+                                    files_note_set(NOTE_CREATED, current_directory, file_selection);
+                                    serial_write(b"AOS folder created\r\n");
+                                }
+                                None => files_note_set(NOTE_FAILED, current_directory, file_selection),
+                            }
+                            render_file_listing(info, disk, file_selection, current_directory);
+                        }
+                    }
+                    0x53 if active == 0 && opened_file.is_none() => {
+                        if let Some(root) = disk {
+                            files_delete(root, current_directory, &mut file_selection);
+                            render_file_listing(info, disk, file_selection, current_directory);
+                        }
+                    }
                     0x1c => {
                         if selected != active {
                             active = selected;
@@ -1485,6 +1563,7 @@ pub extern "sysv64" fn kernel_main(info_ptr: *const BootInfo) -> ! {
                                     && directory_depth < directory_stack.len() {
                                     directory_stack[directory_depth] = current_directory;
                                     directory_depth += 1;
+                                    files_enter(&file.name);
                                     current_directory = file.first_cluster;
                                     file_selection = 0;
                                     render_window(info, 0, disk, file_selection,
@@ -1500,7 +1579,7 @@ pub extern "sysv64" fn kernel_main(info_ptr: *const BootInfo) -> ! {
                                 }
                             }
                         } else if active == 6 {
-                            system_power_off();
+                            system_power_off(info);
                         } else if active == 8 {
                             mouse.erase(info);
                             update_action!();
@@ -1512,6 +1591,7 @@ pub extern "sysv64" fn kernel_main(info_ptr: *const BootInfo) -> ! {
                             render_window(info, 0, disk, file_selection, current_directory);
                         } else if active == 0 && directory_depth > 0 {
                             directory_depth -= 1;
+                            files_leave();
                             current_directory = directory_stack[directory_depth];
                             file_selection = 0;
                             render_window(info, 0, disk, file_selection, current_directory);
@@ -1761,11 +1841,24 @@ const APP_COLOURS: [[u8; 3]; 10] = [
     [46, 164, 120], [92, 98, 218],
 ];
 
-fn system_power_off() -> ! {
+fn system_power_off(info: &BootInfo) -> ! {
     serial_write(b"AOS power off requested\r\n");
+    // A Shutting down screen (the emblem and spinner) for about a second and
+    // a half while the timer still runs, then the machine really powers off.
+    CURSOR_HIDDEN.store(true, Ordering::Relaxed);
+    let began = TICKS.load(Ordering::Relaxed);
+    loop {
+        let now = TICKS.load(Ordering::Relaxed).wrapping_sub(began);
+        if now >= 150 { break; }
+        oobe::shutting_down(info, now);
+        compositor_present(info, None);
+        unsafe { asm!("hlt") };
+    }
     unsafe { asm!("cli") };
+    if info.version >= 5 { power::acpi_power_off(info.rsdp); }
     outw(0x604, 0x2000);  // QEMU ACPI shutdown
     outw(0xb004, 0x2000); // Bochs/older QEMU shutdown
+    serial_write(b"AOS power off did not take effect\r\n");
     loop { unsafe { asm!("hlt") }; }
 }
 
@@ -1876,11 +1969,79 @@ fn wallpaper_colour(w: i64, h: i64, x: i64, y: i64) -> [u8; 3] {
             }
         }
     }
+    // The giant glass A: the AOS emblem, huge and faint, with a bright rim.
+    glass_emblem(&mut rgb, w, h, x, y);
     // Gentle vignette keeps the corners deep.
     let (nx, ny) = ((x - w / 2) * 1024 / w, (y - h / 2) * 1024 / h);
     let edge = ((nx * nx + ny * ny) / 1024).min(1024);
     blend(&mut rgb, [8, 8, 40], edge * 60 / 1024);
     [rgb[0] as u8, rgb[1] as u8, rgb[2] as u8]
+}
+
+/// Squared distance from a point to a line segment (all in 1/16 units).
+fn segment_distance2(px: i64, py: i64, a: (i32, i32), b: (i32, i32)) -> i64 {
+    let (ax, ay, bx, by) = (a.0 as i64 * 16, a.1 as i64 * 16, b.0 as i64 * 16, b.1 as i64 * 16);
+    let (dx, dy) = (bx - ax, by - ay);
+    let len2 = dx * dx + dy * dy;
+    let t = if len2 == 0 { 0 } else { ((px - ax) * dx + (py - ay) * dy).clamp(0, len2) };
+    let (qx, qy) = if len2 == 0 { (ax, ay) } else { (ax + dx * t / len2, ay + dy * t / len2) };
+    (px - qx) * (px - qx) + (py - qy) * (py - qy)
+}
+
+fn polygon_contains(px: i64, py: i64, shape: &[(i32, i32)]) -> bool {
+    let mut odd = false;
+    for edge in 0..shape.len() {
+        let (a, b) = (shape[edge], shape[(edge + 1) % shape.len()]);
+        let (ax, ay, bx, by) = (a.0 as i64 * 16, a.1 as i64 * 16, b.0 as i64 * 16, b.1 as i64 * 16);
+        if (ay > py) != (by > py) {
+            let (left, right) = ((px - ax) * (by - ay), (bx - ax) * (py - ay));
+            if (by > ay && left < right) || (by < ay && left > right) { odd = !odd; }
+        }
+    }
+    odd
+}
+
+fn polygon_distance2(px: i64, py: i64, shape: &[(i32, i32)]) -> i64 {
+    (0..shape.len()).map(|edge| segment_distance2(px, py, shape[edge], shape[(edge + 1) % shape.len()]))
+        .min().unwrap_or(i64::MAX)
+}
+
+/// Blends a large, translucent, glossy AOS emblem into the wallpaper pixel.
+fn glass_emblem(rgb: &mut [i64; 3], w: i64, h: i64, x: i64, y: i64) {
+    use boot_protocol::emblem::{A, BOLT, COUNTER, UNITS};
+    let size = h * 92 / 100;                       // pixels for the 40-unit artwork
+    let (left, top) = (w / 2 - size / 2, h * 46 / 100 - size / 2);
+    let scale = UNITS as i64 * 16;                 // 1/16 units across `size`
+    let (px, py) = ((x - left) * scale / size, (y - top) * scale / size);
+    let blend = |rgb: &mut [i64; 3], colour: [i64; 3], alpha: i64| {
+        let alpha = alpha.clamp(0, 255);
+        for c in 0..3 { rgb[c] = (rgb[c] * (255 - alpha) + colour[c] * alpha) / 255; }
+    };
+    // Roughly the artwork's box plus the glow margin.
+    let margin = 14 * scale / size.max(1);
+    if px < -margin || py < -margin || px > scale + margin || py > scale + margin { return; }
+    let pixel = scale / size.max(1);               // one screen pixel in 1/16 units
+    let body = polygon_contains(px, py, A) && !polygon_contains(px, py, COUNTER);
+    let d2 = polygon_distance2(px, py, A).min(polygon_distance2(px, py, COUNTER));
+    let rim = (pixel * 2).max(1);
+    if body {
+        // Glass: lighter at the top, a diagonal sheen, a bright rim.
+        let down = (py * 100 / scale).clamp(0, 100);
+        let mut alpha = 46 - down * 28 / 100;
+        let band = (px + py * 2 - scale / 2).rem_euclid(scale / 3);
+        if band < scale / 24 { alpha += 14; }
+        blend(rgb, [236, 242, 255], alpha);
+        if d2 < rim * rim { blend(rgb, [255, 255, 255], 120); }
+        else if d2 < rim * rim * 4 { blend(rgb, [255, 255, 255], 42); }
+    } else if d2 < margin * margin {
+        // Soft halo outside the glass.
+        let falloff = 255 - (d2 * 255 / (margin * margin));
+        blend(rgb, [150, 170, 255], falloff * falloff / 255 * 30 / 255);
+    }
+    if polygon_contains(px, py, BOLT) {
+        blend(rgb, [70, 190, 255], 90);
+        if polygon_distance2(px, py, BOLT) < rim * rim { blend(rgb, [190, 235, 255], 130); }
+    }
 }
 
 fn paint_wallpaper_region(info: &BootInfo, x: usize, y: usize,
@@ -2024,23 +2185,140 @@ fn render_window(info: &BootInfo, active: usize, disk: Option<RootInfo>,
     render_top_bar(info);
 }
 
+// ----- Files: the path being browsed, and the note shown in its status bar.
+
+static mut FILES_PATH: [[u8; 11]; 8] = [[b' '; 11]; 8];
+static FILES_DEPTH: AtomicUsize = AtomicUsize::new(0);
+/// A status note (code in the top byte) and where it applies: it is shown
+/// only while the same folder and item are still selected.
+static FILES_NOTE: AtomicU64 = AtomicU64::new(0);
+const NOTE_CONFIRM: u8 = 1;
+const NOTE_CREATED: u8 = 2;
+const NOTE_DELETED: u8 = 3;
+const NOTE_NOT_EMPTY: u8 = 4;
+const NOTE_FAILED: u8 = 5;
+
+fn files_enter(name: &[u8; 11]) {
+    let depth = FILES_DEPTH.load(Ordering::Relaxed);
+    if depth < 8 {
+        unsafe { (*core::ptr::addr_of_mut!(FILES_PATH))[depth] = *name; }
+        FILES_DEPTH.store(depth + 1, Ordering::Relaxed);
+    }
+}
+
+fn files_leave() {
+    let depth = FILES_DEPTH.load(Ordering::Relaxed);
+    FILES_DEPTH.store(depth.saturating_sub(1), Ordering::Relaxed);
+}
+
+fn files_home() { FILES_DEPTH.store(0, Ordering::Relaxed); }
+
+fn files_note_key(directory: u32, selection: usize) -> u64 {
+    (directory as u64) << 24 | (selection as u64 & 0xff_ffff)
+}
+
+fn files_note_set(code: u8, directory: u32, selection: usize) {
+    FILES_NOTE.store((code as u64) << 56 | files_note_key(directory, selection), Ordering::Relaxed);
+}
+
+fn files_note(directory: u32, selection: usize) -> u8 {
+    let note = FILES_NOTE.load(Ordering::Relaxed);
+    if note & 0x00ff_ffff_ffff_ffff == files_note_key(directory, selection) { (note >> 56) as u8 } else { 0 }
+}
+
+/// "NAME.EXT" for an 8.3 directory name.
+fn short_name(name: &[u8; 11], text: &mut TextBuf) {
+    for &letter in &name[..8] { if letter != b' ' { text.push(&[letter]); } }
+    if name[8] != b' ' {
+        text.push(b".");
+        for &letter in &name[8..11] { if letter != b' ' { text.push(&[letter]); } }
+    }
+}
+
+/// Rows the Files list shows, and the first one shown for a selection.
+fn files_rows(height: usize) -> usize { (height.saturating_sub(170) / 34).clamp(1, 10) }
+fn files_first(selection: usize, rows: usize) -> usize { selection.saturating_sub(rows - 1) }
+
+/// The toolbar's New folder and Delete buttons: (x, width) each, for a list
+/// pane that starts at `x` and is `width` wide.
+fn files_buttons(x: usize, width: usize) -> ((usize, usize), (usize, usize)) {
+    let delete = (x + width.saturating_sub(22 + 76), 76);
+    let new = (delete.0.saturating_sub(8 + 108), 108);
+    (new, delete)
+}
+
+/// Creates a folder with a free name in `directory`, returning its index.
+fn files_new_folder(root: RootInfo, directory: u32) -> Option<usize> {
+    let mut name = *b"NEWFOLDR   ";
+    for attempt in 2..100u8 {
+        if find_in(root, directory, &name).is_none() { break; }
+        name = *b"NEWFOL00   ";
+        name[6] = b'0' + attempt / 10;
+        name[7] = b'0' + attempt % 10;
+    }
+    if find_in(root, directory, &name).is_some() { return None; }
+    make_directory(root, directory, &name)?;
+    let mut index = 0usize;
+    while let Some(file) = file_at_directory(root, directory, index) {
+        if file.name == name { return Some(index); }
+        index += 1;
+    }
+    None
+}
+
+/// Delete on the selected item: the first press asks, the second removes it.
+fn files_delete(root: RootInfo, directory: u32, selection: &mut usize) {
+    let Some(file) = file_at_directory(root, directory, *selection) else { return };
+    if files_note(directory, *selection) != NOTE_CONFIRM {
+        files_note_set(NOTE_CONFIRM, directory, *selection);
+        return;
+    }
+    if delete_entry(root, directory, &file.name) {
+        let count = directory_count(root, directory);
+        *selection = (*selection).min(count.saturating_sub(1));
+        files_note_set(NOTE_DELETED, directory, *selection);
+        serial_write(b"AOS Files item deleted\r\n");
+    } else {
+        files_note_set(if file.attributes & 0x10 != 0 { NOTE_NOT_EMPTY } else { NOTE_FAILED },
+                       directory, *selection);
+    }
+}
+
 fn draw_file_list(info: &BootInfo, x: usize, y: usize, width: usize, height: usize,
                   disk: Option<RootInfo>, selection: usize, directory: u32) {
-    // Clean modern toolbar: [< Back] + [Home / Folder] breadcrumb pill
+    // Toolbar: [< Back] [Home / folder / folder] [New folder] [Delete]
     let can_back = directory != 0;
     rounded_rect(info, x + 22, y + 60, 72, 28, 12,
                  if can_back { [224, 236, 255] } else { [237, 241, 249] }, 255);
     draw_text(info, x + 32, y + 64, "< Back", 1,
               if can_back { [36, 86, 178] } else { [152, 166, 190] });
+    let ((new_x, new_w), (del_x, del_w)) = files_buttons(x, width);
+    let count = disk.map_or(0, |root| directory_count(root, directory));
+    let picked = disk.and_then(|root| file_at_directory(root, directory, selection));
+    let note = files_note(directory, selection);
 
     let crumb_x = x + 104;
-    let crumb_w = width.saturating_sub(126);
+    let crumb_w = new_x.saturating_sub(crumb_x + 8);
     rounded_rect(info, crumb_x, y + 60, crumb_w, 28, 12, [238, 243, 252], 255);
-    draw_text(info, crumb_x + 14, y + 64,
-              if directory == 0 { "Home" } else { "Home  /  Folder" }, 1, [48, 68, 106]);
+    let mut path = TextBuf::new();
+    path.push(b"Home");
+    let depth = FILES_DEPTH.load(Ordering::Relaxed).min(8);
+    for level in 0..depth {
+        path.push(b"  /  ");
+        short_name(unsafe { &(*core::ptr::addr_of!(FILES_PATH))[level] }, &mut path);
+    }
+    draw_text_fit(info, crumb_x + 14, y + 64, path.as_str(), 1, [48, 68, 106], crumb_w.saturating_sub(28));
+    rounded_rect(info, new_x, y + 60, new_w, 28, 12, [224, 236, 255], 255);
+    draw_text(info, new_x + 14, y + 64, "+ New folder", 1, [36, 86, 178]);
+    let armed = note == NOTE_CONFIRM;
+    rounded_rect(info, del_x, y + 60, del_w, 28, 12,
+                 if armed { [224, 72, 92] } else if picked.is_some() { [252, 232, 236] } else { [237, 241, 249] }, 255);
+    draw_text(info, del_x + if armed { 14 } else { 16 }, y + 64, if armed { "Sure?" } else { "Delete" }, 1,
+              if armed { [255, 255, 255] } else if picked.is_some() { [168, 40, 62] } else { [152, 166, 190] });
 
-    // Subtle column header
+    // Column headers.
     draw_text(info, x + 58, y + 98, "Name", 1, [118, 134, 162]);
+    draw_text(info, x + width.saturating_sub(300), y + 98, "Type", 1, [118, 134, 162]);
     draw_text(info, x + width.saturating_sub(196), y + 98, "Size", 1, [118, 134, 162]);
     fill_rect(info, x + 22, y + 116, width.saturating_sub(44), 1, [224, 232, 245]);
 
@@ -2049,15 +2327,15 @@ fn draw_file_list(info: &BootInfo, x: usize, y: usize, width: usize, height: usi
         return;
     };
 
-    let max_rows = height.saturating_sub(156) / 34;
-    let first = selection.saturating_sub(max_rows.saturating_sub(1).min(7));
+    let max_rows = files_rows(height);
+    let first = files_first(selection, max_rows);
     let row_w = width.saturating_sub(44);
-    for row in 0..max_rows.min(10) {
+    for row in 0..max_rows {
         let index = first + row;
         let Some(file) = file_at_directory(root, directory, index) else { break };
         let ry = y + 120 + row * 34;
         let is_dir = file.attributes & 0x10 != 0;
-        let is_ais = &file.name[8..11] == b"AIS";
+        let is_text = &file.name[8..11] == b"TXT";
 
         if index == selection {
             rounded_rect(info, x + 22, ry, row_w, 30, 10, [219, 234, 254], 255);
@@ -2069,44 +2347,59 @@ fn draw_file_list(info: &BootInfo, x: usize, y: usize, width: usize, height: usi
         if is_dir {
             rounded_rect(info, ix, iy + 2, 9, 5, 2, [78, 152, 245], 255);
             rounded_rect(info, ix, iy + 5, 18, 12, 3, [64, 140, 240], 255);
-        } else if is_ais {
-            rounded_rect(info, ix + 1, iy + 1, 16, 16, 4, [132, 115, 226], 255);
-            rounded_rect(info, ix + 5, iy + 5, 8, 8, 2, [255, 255, 255], 235);
         } else {
             rounded_rect(info, ix + 2, iy, 14, 18, 3, [255, 255, 255], 255);
             stroke_rect(info, ix + 2, iy, 14, 18, [160, 178, 210]);
-            fill_rect(info, ix + 5, iy + 5, 8, 2, [140, 162, 200]);
-            fill_rect(info, ix + 5, iy + 9, 8, 2, [140, 162, 200]);
-            fill_rect(info, ix + 5, iy + 13, 5, 2, [140, 162, 200]);
-        }
-
-        let mut filename = [0u8; 13];
-        let mut len = 0usize;
-        for &letter in &file.name[..8] {
-            if letter != b' ' { filename[len] = letter; len += 1; }
-        }
-        if file.name[8] != b' ' {
-            filename[len] = b'.'; len += 1;
-            for &letter in &file.name[8..11] {
-                if letter != b' ' { filename[len] = letter; len += 1; }
+            if is_text {
+                fill_rect(info, ix + 5, iy + 5, 8, 2, [140, 162, 200]);
+                fill_rect(info, ix + 5, iy + 9, 8, 2, [140, 162, 200]);
+                fill_rect(info, ix + 5, iy + 13, 5, 2, [140, 162, 200]);
+            } else {
+                fill_rect(info, ix + 5, iy + 8, 8, 5, [180, 192, 218]);
             }
         }
-        let name = core::str::from_utf8(&filename[..len]).unwrap_or("FILE");
-        draw_text(info, x + 58, ry + 6, name, 1, [33, 50, 86]);
 
-        let size_x = x + width.saturating_sub(196);
-        if is_dir {
-            draw_text(info, size_x, ry + 6, "Folder", 1, [96, 116, 152]);
-        } else {
-            draw_size_bytes(info, size_x, ry + 6, file.size);
-        }
+        let mut name = TextBuf::new();
+        short_name(&file.name, &mut name);
+        draw_text_fit(info, x + 58, ry + 6, name.as_str(), 1, [33, 50, 86],
+                      width.saturating_sub(58 + 300 + 12));
 
-        if index == selection && (is_dir || &file.name[8..11] == b"TXT") {
+        draw_text(info, x + width.saturating_sub(300), ry + 6,
+                  if is_dir { "Folder" } else if is_text { "Text file" } else { "File" }, 1, [96, 116, 152]);
+        if !is_dir { draw_size_bytes(info, x + width.saturating_sub(196), ry + 6, file.size); }
+
+        if index == selection && (is_dir || is_text) {
             let ox = x + width.saturating_sub(88);
             rounded_rect(info, ox, ry + 4, 56, 22, 8, [64, 138, 240], 255);
             draw_text(info, ox + 11, ry + 5, "Open", 1, [255, 255, 255]);
         }
     }
+
+    // Status bar: item count and the selected item, or what just happened.
+    let sy = y + height.saturating_sub(34);
+    fill_rect(info, x + 22, sy - 6, width.saturating_sub(44), 1, [224, 232, 245]);
+    let mut status = TextBuf::new();
+    let mut colour = [96, 116, 152];
+    match note {
+        NOTE_CONFIRM => {
+            status.push(b"Press Delete again to remove ");
+            if let Some(file) = picked { short_name(&file.name, &mut status); }
+            colour = [168, 40, 62];
+        }
+        NOTE_CREATED => { status.push(b"Folder created"); }
+        NOTE_DELETED => { status.push(b"Deleted"); }
+        NOTE_NOT_EMPTY => { status.push(b"That folder is not empty, so it was kept"); colour = [168, 40, 62]; }
+        NOTE_FAILED => { status.push(b"Could not complete that"); colour = [168, 40, 62]; }
+        _ => {
+            status.num(count as u64).push(if count == 1 { b" item" } else { b" items" });
+            if let Some(file) = picked {
+                status.push(b"   |   ");
+                short_name(&file.name, &mut status);
+                if file.attributes & 0x10 == 0 { status.push(b"   ").size(file.size as u64); }
+            }
+        }
+    }
+    draw_text_fit(info, x + 24, sy, status.as_str(), 1, colour, width.saturating_sub(48));
 }
 
 fn render_file_listing(info: &BootInfo, disk: Option<RootInfo>,
@@ -2300,7 +2593,7 @@ fn terminal_command(disk: Option<RootInfo>, info: &BootInfo, line: &[u8], output
         return copy_output(output, b"/home/user");
     }
     if line == b"mem" {
-        return copy_output(output, b"Identity paging (4 GB), RAM compositor, Ring-3 AIS64 active.");
+        return copy_output(output, b"Identity paging (4 GB), RAM compositor, Ring-3 runtime active.");
     }
     if let Some(rest) = line.strip_prefix(b"echo ") {
         return copy_output(output, rest);
@@ -2796,7 +3089,12 @@ fn render_start_menu(info: &BootInfo, query: &[u8], selection: usize) {
     mark_dirty(x, origin_y, region_width, region_height);
 }
 
+/// The local time in the region chosen in the OOBE (the hardware clock holds UTC).
 fn read_clock() -> (u8, u8, u8, u8, u8) {
+    oobe::local_time(read_rtc())
+}
+
+fn read_rtc() -> (u8, u8, u8, u8, u8) {
     let read = |register: u8| { outb(0x70, register); inb(0x71) };
     // Take a stable RTC sample outside its update window.
     for _ in 0..1000 { if read(0x0a) & 0x80 == 0 { break; } }
@@ -3195,7 +3493,23 @@ fn files_sidebar_width(width: usize) -> usize {
     if width >= 620 { 196 } else { 0 }
 }
 
-/// Files' navigation pane: Home, and This PC with the AOS drive's space.
+/// The folders in the root directory, for the navigation pane (at most 4).
+fn files_root_folders(disk: Option<RootInfo>) -> ([FileEntry; 4], usize) {
+    let blank = FileEntry { name: [b' '; 11], attributes: 0, first_cluster: 0, size: 0 };
+    let mut found = [blank; 4];
+    let mut count = 0usize;
+    if let Some(root) = disk {
+        let mut index = 0usize;
+        while count < 4 {
+            let Some(file) = file_at_directory(root, 0, index) else { break };
+            if file.attributes & 0x10 != 0 && file.first_cluster >= 2 { found[count] = file; count += 1; }
+            index += 1;
+        }
+    }
+    (found, count)
+}
+
+/// Files' navigation pane: Home, the folders in it, and This PC with the AOS drive's space.
 fn draw_files_sidebar(info: &BootInfo, x: usize, y: usize, side: usize, height: usize,
                       radius: usize, disk: Option<RootInfo>, at_home: bool) {
     const TINT: [u8; 3] = [238, 243, 251];
@@ -3208,6 +3522,23 @@ fn draw_files_sidebar(info: &BootInfo, x: usize, y: usize, side: usize, height: 
     rounded_rect(info, x + 24, y + 70, 9, 5, 2, [78, 152, 245], 255);
     rounded_rect(info, x + 24, y + 73, 18, 12, 3, [64, 140, 240], 255);
     draw_text(info, x + 52, y + 69, "Home", 1, HEALTH_TEXT);
+    // The folders in Home, one level in.
+    let (folders, folder_count) = files_root_folders(disk);
+    let top_of_path = if FILES_DEPTH.load(Ordering::Relaxed) > 0 {
+        Some(unsafe { (*core::ptr::addr_of!(FILES_PATH))[0] })
+    } else { None };
+    for (row, folder) in folders[..folder_count].iter().enumerate() {
+        let fy = y + 94 + row * 28;
+        if top_of_path == Some(folder.name) {
+            rounded_rect(info, x + 12, fy, side - 20, 26, 10, [216, 230, 252], 255);
+        }
+        rounded_rect(info, x + 34, fy + 8, 8, 4, 2, [120, 170, 246], 255);
+        rounded_rect(info, x + 34, fy + 10, 16, 10, 3, [96, 156, 244], 255);
+        let mut name = TextBuf::new();
+        short_name(&folder.name, &mut name);
+        draw_text_fit(info, x + 58, fy + 5, name.as_str(), 1, HEALTH_TEXT, side.saturating_sub(70));
+    }
+    let y = y + folder_count * 28;
     draw_text(info, x + 22, y + 110, "This PC", 1, HEALTH_MUTED);
     // The drive: a disk body with a light.
     rounded_rect(info, x + 22, y + 136, 26, 16, 4, [112, 128, 160], 255);
