@@ -124,6 +124,8 @@ pub(crate) fn render(info: &BootInfo) {
     }
     push_gap(&mut rows, &mut used_rows, cursor, total);
     let unallocated = total.saturating_sub(allocated + 2048).min(total);
+    // Under 1 MiB is only partition alignment.
+    let unallocated = if unallocated < MIN_GAP { 0 } else { unallocated };
 
     // Header: the disk.
     let mut model = [0u8; 40];

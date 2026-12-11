@@ -164,13 +164,18 @@ Health; Start opens centred above it. Start has the only search box; type as soo
 blinks in the box). Drag a window by its title bar to move it; it stays on
 screen between the top bar and the taskbar.
 
-**The data volume.** AOS Setup formats the rest of the disk as a FAT16 volume
+**The data volume.** AOS Setup formats the rest of the disk as one volume
 (partition type 0x01, volume `AOS (C:)`) and copies the starter files from the
-seed image into it: up to 2 GB (65524 clusters), with the cluster size scaled
-to the free space (4 KiB on small disks up to 32 KiB on disks of 2 GB or more).
-The live session still uses the 1.44 MB FAT12 seed in RAM. The kernel reads
-both FAT12 and FAT16, so installs made by earlier previews keep working (their
-volume stays 1.4 MB until reinstalled).
+seed image into it. Up to 2 GB it is FAT16, with the cluster size scaled to the
+space (4 KiB to 32 KiB, 65524 clusters at most). A bigger disk gets FAT32 that
+fills the whole disk, with 4 KiB clusters up to 8 GB and then 8, 16 and 32 KiB
+(FSInfo keeps the free-cluster count, so System Health and Files do not read the
+whole FAT). The live session still uses the 1.44 MB FAT12 seed in RAM. The kernel
+reads FAT12, FAT16 and FAT32, so installs made by earlier previews keep working
+(their volume stays as it was until reinstalled). `test_setup.py` installs onto
+a 64 MB disk (FAT16); `AOS_SETUP_DISK_MB=4096` installs onto 4 GB (FAT32), and
+`AOS_WAIT_SCALE` stretches its waits when QEMU on Windows delivers few timer
+ticks.
 
 **Files** has a navigation pane with Home and This PC: the AOS drive
 (`AOS (C:)`, or `AOS Live (RAM)` in the live session) with a bar and the free

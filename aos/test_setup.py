@@ -35,6 +35,7 @@ def esp_loader(disk):
         image.seek((ESP_DATA_LBA + (first - 2) * 2) * 512)
         return first, size, image.read(size)
 
+WAIT_SCALE = float(os.environ.get("AOS_WAIT_SCALE", 3))
 DISK_BYTES = int(os.environ.get("AOS_SETUP_DISK_MB", 64)) * 1024 * 1024
 
 
@@ -57,9 +58,14 @@ def main():
     ]
 
     def wait_log(message, count=1, timeout=30):
-        deadline = time.time() + timeout
+        # QEMU on Windows can deliver far fewer timer interrupts when the host's
+        # timer resolution is coarse, which slows every tick-paced step.
+        began = time.time()
+        deadline = began + timeout * WAIT_SCALE
         while time.time() < deadline:
             if serial.exists() and serial.read_bytes().count(message) >= count:
+                if time.time() - began > 8:
+                    print(f"[aos] slow step: {message.decode(errors='replace')} took {time.time() - began:.0f} s")
                 return
             time.sleep(.2)
         raise AssertionError(f"timed out waiting for {message!r}")
@@ -108,20 +114,42 @@ def main():
 
     assert mbr[0x1a0:0x1a8] == b"AOSOOBE1", "Setup did not request the first-boot OOBE"
 
-    # The data volume is a FAT16 volume that fills the disk, not the 1.4 MB seed.
+    # The data volume is FAT16 up to 2 GB and FAT32 beyond, filling the disk.
     start, total = struct.unpack_from("<II", mbr, 462 + 8)
-    with open(disk, "rb") as installed:
-        installed.seek(start * 512)
-        volume = installed.read(total * 512)
-    assert volume[54:62] == b"FAT16   ", "the data volume is not FAT16"
-    assert struct.unpack_from("<I", volume, 32)[0] == total, "BPB size differs from the partition"
-    assert total * 512 > min(16 * 1024 * 1024, DISK_BYTES // 4), f"data volume is only {total * 512} bytes"
-    print(f"[aos] installed data volume: {total * 512 / 1048576:.0f} MB, {volume[13]} sectors per cluster")
-    sectors_per_cluster = volume[13]
-    reserved, fat_sectors = struct.unpack_from("<H", volume, 14)[0], struct.unpack_from("<H", volume, 22)[0]
-    root_entries = struct.unpack_from("<H", volume, 17)[0]
-    root_at = (reserved + 2 * fat_sectors) * 512
-    data_at = root_at + root_entries * 32
+
+    def volume_read(offset, size):
+        with open(disk, "rb") as installed:
+            installed.seek(start * 512 + offset)
+            return installed.read(size)
+
+    boot = volume_read(0, 512)
+    fat32 = boot[82:90] == b"FAT32   "
+    assert fat32 or boot[54:62] == b"FAT16   ", "the data volume is neither FAT16 nor FAT32"
+    assert struct.unpack_from("<I", boot, 32)[0] == total, "BPB size differs from the partition"
+    assert total * 512 > min(16 * 1024 * 1024, DISK_BYTES // 4), \
+        f"data volume is only {total * 512} bytes"
+    if DISK_BYTES > 2.2 * 2**30:
+        assert fat32, "a disk over 2 GB should get a FAT32 data volume"
+        assert total * 512 > DISK_BYTES * .9, "the FAT32 volume does not fill the disk"
+    sectors_per_cluster = boot[13]
+    reserved = struct.unpack_from("<H", boot, 14)[0]
+    if fat32:
+        fat_sectors = struct.unpack_from("<I", boot, 36)[0]
+        root_cluster = struct.unpack_from("<I", boot, 44)[0]
+        data_at = (reserved + 2 * fat_sectors) * 512
+        clusters = (total - reserved - 2 * fat_sectors) // sectors_per_cluster
+        fsinfo = volume_read(512, 512)
+        assert fsinfo[:4] == b"RRaA" and fsinfo[484:488] == b"rrAa", "FSInfo is missing"
+        free = struct.unpack_from("<I", fsinfo, 488)[0]
+        assert 0 < free < clusters, f"FSInfo free count {free} of {clusters} clusters is wrong"
+        assert volume_read(6 * 512, 512) == boot, "the backup boot sector differs"
+    else:
+        fat_sectors = struct.unpack_from("<H", boot, 22)[0]
+        root_entries = struct.unpack_from("<H", boot, 17)[0]
+        root_at = (reserved + 2 * fat_sectors) * 512
+        data_at = root_at + root_entries * 32
+    print(f"[aos] installed data volume: {total * 512 / 1048576:.0f} MB "
+          f"{'FAT32' if fat32 else 'FAT16'}, {sectors_per_cluster} sectors per cluster")
 
     def entries(chunk):
         for at in range(0, len(chunk), 32):
@@ -129,15 +157,17 @@ def main():
             if entry[0] == 0:
                 break
             if entry[0] != 0xe5 and entry[11] != 0x0f:
-                yield entry[:11].decode("latin1"), entry[11], struct.unpack_from("<H", entry, 26)[0], \
+                cluster = struct.unpack_from("<H", entry, 26)[0]
+                if fat32:
+                    cluster |= struct.unpack_from("<H", entry, 20)[0] << 16
+                yield entry[:11].decode("latin1"), entry[11], cluster, \
                     struct.unpack_from("<I", entry, 28)[0]
 
     def cluster_data(cluster, size):
-        at = data_at + (cluster - 2) * sectors_per_cluster * 512
-        return volume[at:at + max(size, 1)]
+        return volume_read(data_at + (cluster - 2) * sectors_per_cluster * 512, max(size, 1))
 
-    root = {name: (attrs, cluster, size) for name, attrs, cluster, size in
-            entries(volume[root_at:data_at])}
+    root_chunk = cluster_data(root_cluster, 4096) if fat32 else volume_read(root_at, root_entries * 32)
+    root = {name: (attrs, cluster, size) for name, attrs, cluster, size in entries(root_chunk)}
     assert "README  TXT" in root and "HELLO   AIS" in root and "DOCS       " in root, \
         f"starter files missing from the new volume: {sorted(root)}"
     attrs, cluster, size = root["README  TXT"]
@@ -243,11 +273,16 @@ def main():
     with open(disk, "rb") as installed:
         mbr = installed.read(512)
         assert mbr[0x1a0:0x1a8] == bytes(8), "OOBE did not clear its first-boot marker"
-        installed.seek(DATA_PARTITION_START * 512)
-        volume = installed.read(2880 * 512)
-    assert b"user=Talmeez Ahmad\ndevice=AOS-TEST\nregion=United Kingdom\nrole=administrator\n" in volume, \
+    root_now = {name: (cluster, size) for name, _, cluster, size in entries(
+        cluster_data(root_cluster, 4096) if fat32 else volume_read(root_at, root_entries * 32))}
+
+    def root_file(name):
+        cluster, size = root_now[name]
+        return cluster_data(cluster, size)[:size]
+
+    assert root_file("SETTINGSCFG") == b"user=Talmeez Ahmad\ndevice=AOS-TEST\nregion=United Kingdom\nrole=administrator\n", \
         "OOBE answers were not saved to SETTINGS.CFG"
-    assert b"ps2mouse\nabsolutepointer\nclock\nbridge\n" in volume, "DRIVERS.CFG was not saved"
+    assert root_file("DRIVERS CFG") == b"ps2mouse\nabsolutepointer\nclock\nbridge\n", "DRIVERS.CFG was not saved"
     first_cluster, _, installed_loader = esp_loader(disk)
     assert installed_loader == loader, "Setup did not install this build's loader"
 

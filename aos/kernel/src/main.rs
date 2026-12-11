@@ -666,8 +666,8 @@ pub extern "sysv64" fn kernel_main(info_ptr: *const BootInfo) -> ! {
     let mut selected = 0usize;
     let mut active = 0usize;
     let mut file_selection = 0usize;
-    let mut current_directory = 0u16;
-    let mut directory_stack = [0u16; 8];
+    let mut current_directory = 0u32;
+    let mut directory_stack = [0u32; 8];
     let mut directory_depth = 0usize;
     let mut opened_file: Option<FileEntry> = None;
     let mut file_buffer = [0u8; 4096];
@@ -1948,7 +1948,7 @@ fn move_window_to(info: &BootInfo, x: isize, y: isize) {
 }
 
 fn render_window(info: &BootInfo, active: usize, disk: Option<RootInfo>,
-                 selection: usize, directory: u16) {
+                 selection: usize, directory: u32) {
     WINDOW_VISIBLE.store(true, Ordering::Relaxed);
     SHELL_ACTIVE.store(active, Ordering::Relaxed);
     let (x, y, width, height) = window_rect(info);
@@ -2025,7 +2025,7 @@ fn render_window(info: &BootInfo, active: usize, disk: Option<RootInfo>,
 }
 
 fn draw_file_list(info: &BootInfo, x: usize, y: usize, width: usize, height: usize,
-                  disk: Option<RootInfo>, selection: usize, directory: u16) {
+                  disk: Option<RootInfo>, selection: usize, directory: u32) {
     // Clean modern toolbar: [< Back] + [Home / Folder] breadcrumb pill
     let can_back = directory != 0;
     rounded_rect(info, x + 22, y + 60, 72, 28, 12,
@@ -2110,7 +2110,7 @@ fn draw_file_list(info: &BootInfo, x: usize, y: usize, width: usize, height: usi
 }
 
 fn render_file_listing(info: &BootInfo, disk: Option<RootInfo>,
-                       selection: usize, directory: u16) {
+                       selection: usize, directory: u32) {
     let (x, y, width, height) = window_rect(info);
     let radius = if WINDOW_MAXIMIZED.load(Ordering::Relaxed) { 0 } else { 16 };
     rounded_rect(info, x + 2, y + 50, width - 4, height - 52, radius, [248, 250, 255], 255);

@@ -3,8 +3,8 @@
 //! It runs from the live ISO and installs AOS onto the primary-master ATA
 //! disk with the same layout as `install.py`: an MBR, a FAT16 EFI system
 //! partition holding this loader as `\EFI\BOOT\BOOTX64.EFI`, and the AOS
-//! data volume: a FAT16 volume that fills the rest of the disk (up to 2 GB,
-//! with the cluster size scaled to the space) and receives a copy of the
+//! data volume: a FAT16 volume (up to 2 GB, with the cluster size scaled to
+//! the space) or, on bigger disks, a FAT32 volume that fills the rest of the disk and receives a copy of the
 //! starter files from the seed image.
 
 use super::*;
@@ -25,22 +25,50 @@ const DATA_MAX_CLUSTERS: u32 = 65524;
 /// The smallest disk Setup accepts after the system partition: 4 MiB.
 const DATA_MIN_SECTORS: u32 = 8192;
 
-/// The data volume's geometry for `available` sectors: sectors per cluster,
-/// sectors per FAT and the volume's total sectors. Small disks get small
-/// clusters and large ones big clusters, so the 65524-cluster FAT16 limit
-/// (2 GB with 32 KiB clusters) is only reached on big disks.
-fn data_layout(available: u32) -> (u32, u32, u32) {
+/// The data volume's geometry.
+struct DataLayout {
+    fat32: bool,
+    spc: u32,
+    reserved: u32,
+    fat_sectors: u32,
+    volume_sectors: u32,
+}
+
+impl DataLayout {
+    /// The first data sector, counted from the start of the volume.
+    fn data_start(&self) -> u32 {
+        self.reserved + 2 * self.fat_sectors + if self.fat32 { 0 } else { DATA_ROOT_SECTORS }
+    }
+}
+
+/// The data volume's geometry for `available` sectors. Up to 2 GB it is a
+/// FAT16 volume whose cluster size scales with the disk (65524 clusters at
+/// most). A bigger disk gets one FAT32 volume that fills it, with Windows'
+/// usual cluster sizes (4 KiB up to 8 GB, then 8, 16 and 32 KiB).
+fn data_layout(available: u32) -> DataLayout {
+    if available > 64 * 65000 {
+        let spc = if available <= 16_777_216 { 8 } else if available <= 33_554_432 { 16 }
+                  else if available <= 67_108_864 { 32 } else { 64 };
+        let reserved = 32;
+        let guess = available / spc;
+        let fat = ((guess + 2) * 4).div_ceil(512);
+        let start = reserved + 2 * fat;
+        let clusters = available.saturating_sub(start) / spc;
+        return DataLayout { fat32: true, spc, reserved, fat_sectors: fat,
+                            volume_sectors: start + clusters * spc };
+    }
     let spc = [8u32, 16, 32, 64].into_iter()
         .find(|spc| available <= spc * 65000).unwrap_or(64);
     let guess = (available / spc).min(DATA_MAX_CLUSTERS);
     let fat = ((guess + 2) * 2).div_ceil(512);
     let data_lba = 1 + 2 * fat + DATA_ROOT_SECTORS;
     let clusters = (available.saturating_sub(data_lba) / spc).min(DATA_MAX_CLUSTERS);
-    (spc, fat, data_lba + clusters * spc)
+    DataLayout { fat32: false, spc, reserved: 1, fat_sectors: fat,
+                 volume_sectors: data_lba + clusters * spc }
 }
 
 /// Copies one folder of the seed volume into the new volume.
-fn copy_folder(source: RootInfo, target: RootInfo, from: u16, to: u16, depth: usize) -> bool {
+fn copy_folder(source: RootInfo, target: RootInfo, from: u32, to: u32, depth: usize) -> bool {
     let mut index = 0;
     let mut content = [0u8; 8192];
     while let Some(file) = file_at_directory(source, from, index) {
@@ -598,55 +626,95 @@ fn install_disk(info: &BootInfo, setup: &mut Setup,
     report(setup, 2, 0);
     let disk_sectors = ata_identify_sectors().unwrap_or(0);
     let available = disk_sectors.saturating_sub(DATA_PARTITION_START).max(DATA_MIN_SECTORS);
-    let (spc, fat_sectors, volume_sectors) = data_layout(available);
+    let layout = data_layout(available);
+    let (spc, fat_sectors, volume_sectors) = (layout.spc, layout.fat_sectors, layout.volume_sectors);
+    let clusters = (volume_sectors - layout.data_start()) / spc;
     let mut data_boot = [0u8; 512];
-    data_boot[..3].copy_from_slice(b"\xeb\x3c\x90");
+    data_boot[..3].copy_from_slice(b"\xeb\x58\x90");
     data_boot[3..11].copy_from_slice(b"AOS     ");
     data_boot[11..13].copy_from_slice(&512u16.to_le_bytes());
     data_boot[13] = spc as u8;
-    data_boot[14..16].copy_from_slice(&1u16.to_le_bytes());
+    data_boot[14..16].copy_from_slice(&(layout.reserved as u16).to_le_bytes());
     data_boot[16] = 2;
-    data_boot[17..19].copy_from_slice(&(DATA_ROOT_ENTRIES as u16).to_le_bytes());
-    if volume_sectors < 65536 {
-        data_boot[19..21].copy_from_slice(&(volume_sectors as u16).to_le_bytes());
+    if !layout.fat32 {
+        data_boot[17..19].copy_from_slice(&(DATA_ROOT_ENTRIES as u16).to_le_bytes());
+        if volume_sectors < 65536 {
+            data_boot[19..21].copy_from_slice(&(volume_sectors as u16).to_le_bytes());
+        }
     }
     data_boot[21] = 0xf8;
-    data_boot[22..24].copy_from_slice(&(fat_sectors as u16).to_le_bytes());
+    if !layout.fat32 { data_boot[22..24].copy_from_slice(&(fat_sectors as u16).to_le_bytes()); }
     data_boot[24..28].copy_from_slice(&[63, 0, 255, 0]);
     data_boot[28..32].copy_from_slice(&DATA_PARTITION_START.to_le_bytes());
     data_boot[32..36].copy_from_slice(&volume_sectors.to_le_bytes());
-    data_boot[36] = 0x80;
-    data_boot[38] = 0x29;
-    data_boot[39..43].copy_from_slice(&0xA064_2027u32.to_le_bytes());
-    data_boot[43..54].copy_from_slice(b"AOS DATA   ");
-    data_boot[54..62].copy_from_slice(b"FAT16   ");
+    if layout.fat32 {
+        data_boot[36..40].copy_from_slice(&fat_sectors.to_le_bytes());
+        data_boot[44..48].copy_from_slice(&2u32.to_le_bytes());   // root directory cluster
+        data_boot[48..50].copy_from_slice(&1u16.to_le_bytes());   // FSInfo sector
+        data_boot[50..52].copy_from_slice(&6u16.to_le_bytes());   // backup boot sector
+        data_boot[64] = 0x80;
+        data_boot[66] = 0x29;
+        data_boot[67..71].copy_from_slice(&0xA064_2027u32.to_le_bytes());
+        data_boot[71..82].copy_from_slice(b"AOS DATA   ");
+        data_boot[82..90].copy_from_slice(b"FAT32   ");
+    } else {
+        data_boot[36] = 0x80;
+        data_boot[38] = 0x29;
+        data_boot[39..43].copy_from_slice(&0xA064_2027u32.to_le_bytes());
+        data_boot[43..54].copy_from_slice(b"AOS DATA   ");
+        data_boot[54..62].copy_from_slice(b"FAT16   ");
+    }
     data_boot[510] = 0x55;
     data_boot[511] = 0xaa;
     if !write(DATA_PARTITION_START, &data_boot) { return false; }
-    let format_sectors = 2 * fat_sectors + DATA_ROOT_SECTORS;
+    if layout.fat32 {
+        // FSInfo: free-cluster count (all but the root directory's) and the next free one.
+        let mut fsinfo = [0u8; 512];
+        fsinfo[..4].copy_from_slice(b"RRaA");
+        fsinfo[484..488].copy_from_slice(b"rrAa");
+        fsinfo[488..492].copy_from_slice(&(clusters - 1).to_le_bytes());
+        fsinfo[492..496].copy_from_slice(&3u32.to_le_bytes());
+        fsinfo[510] = 0x55;
+        fsinfo[511] = 0xaa;
+        if !write(DATA_PARTITION_START + 1, &fsinfo) || !write(DATA_PARTITION_START + 6, &data_boot)
+            || !write(DATA_PARTITION_START + 7, &fsinfo) { return false; }
+    }
+    // Both FATs (entries 0 and 1, plus the root cluster for FAT32) and the root directory.
+    let format_sectors = 2 * fat_sectors + if layout.fat32 { spc } else { DATA_ROOT_SECTORS };
+    let mut shown = 0;
     for index in 0..format_sectors {
         let mut sector = [0u8; 512];
-        if index % fat_sectors.max(1) == 0 && index < 2 * fat_sectors {
-            sector[..4].copy_from_slice(&[0xf8, 0xff, 0xff, 0xff]);
+        if index < 2 * fat_sectors && index % fat_sectors.max(1) == 0 {
+            if layout.fat32 {
+                sector[..4].copy_from_slice(&0x0fff_fff8u32.to_le_bytes());
+                sector[4..8].copy_from_slice(&0x0fff_ffffu32.to_le_bytes());
+                sector[8..12].copy_from_slice(&0x0fff_ffffu32.to_le_bytes());
+            } else {
+                sector[..4].copy_from_slice(&[0xf8, 0xff, 0xff, 0xff]);
+            }
         }
-        if !write(DATA_PARTITION_START + 1 + index, &sector) { return false; }
-        report(setup, 2, (index + 1) * 40 / format_sectors);
+        if !write(DATA_PARTITION_START + layout.reserved + index, &sector) { return false; }
+        let percent = (index + 1) * 40 / format_sectors;
+        if percent != shown { shown = percent; report(setup, 2, percent); }
     }
     set_seed(info.seed as usize, info.seed_size);
     let Some(source) = read_seed_info() else { return false };
-    let data_lba = 1 + 2 * fat_sectors + DATA_ROOT_SECTORS;
+    let data_lba = layout.data_start();
     let target = RootInfo {
-        fat_lba: DATA_PARTITION_START + 1,
+        fat_lba: DATA_PARTITION_START + layout.reserved,
         fat_size: fat_sectors,
         fat_count: 2,
-        lba: DATA_PARTITION_START + 1 + 2 * fat_sectors,
-        sectors: DATA_ROOT_SECTORS,
+        lba: DATA_PARTITION_START + layout.reserved + 2 * fat_sectors,
+        sectors: if layout.fat32 { 0 } else { DATA_ROOT_SECTORS },
         data_lba: DATA_PARTITION_START + data_lba,
         volume_end_lba: DATA_PARTITION_START + volume_sectors,
         sectors_per_cluster: spc,
         entries: 0,
         source: SOURCE_DISK,
-        fat16: true,
+        fat16: !layout.fat32,
+        fat32: layout.fat32,
+        root_cluster: if layout.fat32 { 2 } else { 0 },
+        info_lba: if layout.fat32 { DATA_PARTITION_START + 1 } else { 0 },
     };
     report(setup, 2, 50);
     if !copy_folder(source, target, 0, 0, 0) { return false; }

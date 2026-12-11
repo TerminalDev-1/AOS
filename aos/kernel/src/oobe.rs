@@ -550,37 +550,52 @@ fn draw_emblem(info: &BootInfo, x: usize, y: usize) {
 /// A full-screen moment over a slowly shifting colour: the AOS emblem, the
 /// message, an optional progress bar and a ring of white dots turning
 /// underneath, like the boot screen.
+static SCREEN_KEY: AtomicU64 = AtomicU64::new(0);
+
 fn full_screen(info: &BootInfo, now: u64, message: &str, sub: &str, detail: &str,
                progress: Option<u32>) {
-    // Background drifts between deep indigo, violet and blue.
+    // Background drifts between deep indigo, violet and blue, in steps small
+    // enough not to show, so the whole screen is only repainted every few frames.
     let palette: [[u32; 3]; 3] = [[38, 30, 120], [92, 36, 140], [20, 70, 160]];
     let phase = (now % 600) as u32;
     let (a, b) = (palette[(phase / 200) as usize], palette[((phase / 200 + 1) % 3) as usize]);
-    let t = (phase % 200) * 255 / 200;
+    let t = (phase % 200) * 255 / 200 / 16 * 16;
     let bg = [((a[0] * (255 - t) + b[0] * t) / 255) as u8, ((a[1] * (255 - t) + b[1] * t) / 255) as u8,
               ((a[2] * (255 - t) + b[2] * t) / 255) as u8];
-    fill_rect(info, 0, 0, info.width, info.height, bg);
     let top = (info.height / 2).saturating_sub(190).max(16);
-    draw_emblem(info, (info.width - EMBLEM_SIZE) / 2, top);
     let cy = top + EMBLEM_SIZE + 30;
-    draw_text(info, (info.width - text_width(message, 2)) / 2, cy, message, 2, [255, 255, 255]);
-    draw_text(info, (info.width - text_width(sub, 1)) / 2, cy + 40, sub, 1, [200, 206, 236]);
-    if !detail.is_empty() {
-        draw_text(info, (info.width - text_width(detail, 1)) / 2, cy + 64, detail, 1, [170, 178, 220]);
+    let (sx, sy) = (info.width / 2, cy + 172);
+
+    // Everything but the spinner is repainted only when it changed.
+    let mut key = 0xcbf2_9ce4_8422_2325u64;
+    for &byte in message.as_bytes().iter().chain(sub.as_bytes()).chain(detail.as_bytes())
+        .chain(&bg).chain(&progress.unwrap_or(1000).to_le_bytes()) {
+        key = (key ^ byte as u64).wrapping_mul(0x100_0000_01b3);
     }
-    if let Some(percent) = progress {
-        let bar_w = 360.min(info.width.saturating_sub(80));
-        let bar_x = (info.width - bar_w) / 2;
-        let bar_y = cy + 96;
-        rounded_rect(info, bar_x, bar_y, bar_w, 8, 4, [255, 255, 255], 55);
-        let filled = bar_w * percent.min(100) as usize / 100;
-        if filled > 0 { rounded_rect(info, bar_x, bar_y, filled.max(8), 8, 4, [255, 255, 255], 255); }
+    if SCREEN_KEY.swap(key, Ordering::Relaxed) != key {
+        fill_rect(info, 0, 0, info.width, info.height, bg);
+        draw_emblem(info, (info.width - EMBLEM_SIZE) / 2, top);
+        draw_text(info, (info.width - text_width(message, 2)) / 2, cy, message, 2, [255, 255, 255]);
+        draw_text(info, (info.width - text_width(sub, 1)) / 2, cy + 40, sub, 1, [200, 206, 236]);
+        if !detail.is_empty() {
+            draw_text(info, (info.width - text_width(detail, 1)) / 2, cy + 64, detail, 1, [170, 178, 220]);
+        }
+        if let Some(percent) = progress {
+            let bar_w = 360.min(info.width.saturating_sub(80));
+            let bar_x = (info.width - bar_w) / 2;
+            let bar_y = cy + 96;
+            rounded_rect(info, bar_x, bar_y, bar_w, 8, 4, [255, 255, 255], 55);
+            let filled = bar_w * percent.min(100) as usize / 100;
+            if filled > 0 { rounded_rect(info, bar_x, bar_y, filled.max(8), 8, 4, [255, 255, 255], 255); }
+        }
+        mark_dirty(0, 0, info.width, info.height);
+    } else {
+        fill_rect(info, sx - 40, sy - 40, 80, 80, bg);
+        mark_dirty(sx - 40, sy - 40, 80, 80);
     }
     // Spinner: five dots easing round a ring (fixed-point, no floats).
     // Clockwise on screen: bottom, left, top, right.
     const RING: [(i32, i32); 32] = [(0, 30), (-6, 29), (-11, 28), (-17, 25), (-21, 21), (-25, 17), (-28, 11), (-29, 6), (-30, 0), (-29, -6), (-28, -11), (-25, -17), (-21, -21), (-17, -25), (-11, -28), (-6, -29), (0, -30), (6, -29), (11, -28), (17, -25), (21, -21), (25, -17), (28, -11), (29, -6), (30, 0), (29, 6), (28, 11), (25, 17), (21, 21), (17, 25), (11, 28), (6, 29)];
-    let sx = info.width / 2;
-    let sy = cy + 172;
     // Position on the ring over one turn, slow at the bottom and fast over the top.
     const EASE: [u8; 64] = [0,0,1,1,1,2,2,2,3,3,3,4,4,5,5,6,6,7,7,8,8,9,9,10,11,11,12,13,13,14,15,15,16,17,17,18,19,19,20,21,21,22,23,23,24,24,25,25,26,26,27,27,28,28,29,29,29,30,30,30,31,31,31,0];
     for dot in 0..5u64 {
@@ -588,5 +603,5 @@ fn full_screen(info: &BootInfo, now: u64, message: &str, sub: &str, detail: &str
         let (dx, dy) = RING[EASE[t as usize] as usize];
         circle(info, (sx as i32 + dx) as usize, (sy as i32 + dy) as usize, 4, [255, 255, 255], 255);
     }
-    mark_dirty(0, 0, info.width, info.height);
+    mark_dirty(sx - 40, sy - 40, 80, 80);
 }
