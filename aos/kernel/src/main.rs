@@ -13,6 +13,7 @@ mod drivers;
 mod esp;
 mod io;
 mod oobe;
+mod power;
 mod setup;
 mod signin;
 mod storage;
@@ -585,6 +586,7 @@ pub extern "sysv64" fn kernel_main(info_ptr: *const BootInfo) -> ! {
         }
         serial_write(b"PIT timer ticks confirmed\r\n");
     }
+    power::init();
     let user_runtime = match (page_tables, interrupt_table) {
         (Some(pml4), Some(idt)) => user::Runtime::install(&mut frames, pml4, idt),
         _ => None,
@@ -1604,7 +1606,9 @@ pub extern "sysv64" fn kernel_main(info_ptr: *const BootInfo) -> ! {
         if tick.wrapping_sub(meter_tick) >= 100 {
             let stamp = rdtsc();
             let total = stamp.wrapping_sub(meter_start).max(1);
-            CPU_LOAD.store(100 - (halted_cycles.min(total) * 100 / total), Ordering::Relaxed);
+            let load = 100 - (halted_cycles.min(total) * 100 / total);
+            CPU_LOAD.store(load, Ordering::Relaxed);
+            power::follow_load(load);
             meter_tick = tick;
             meter_start = stamp;
             halted_cycles = 0;
@@ -3114,6 +3118,13 @@ fn render_system_health(info: &BootInfo, disk: Option<RootInfo>) {
     if disk_bytes > 0 {
         disk_line.size(disk_bytes).push(if ahci::active() { b" SATA disk" } else { b" IDE disk" });
     } else { disk_line.push(b"No disk in use"); }
+    let mut temperature = TextBuf::new();
+    if let Some(degrees) = power::temperature() {
+        temperature.push(b"CPU ").num(degrees as u64).push(b" C");
+        if let Some(state) = power::state() {
+            temperature.push(if state == 0 { b", full speed" } else { b", low power" });
+        }
+    }
     let mut screen = TextBuf::new();
     screen.push(b"Display ").num(info.width as u64).push(b" x ").num(info.height as u64);
     let lines = [
@@ -3121,8 +3132,9 @@ fn render_system_health(info: &BootInfo, disk: Option<RootInfo>) {
         core::str::from_utf8(&model[..model_len]).unwrap_or(""),
         disk_line.as_str(),
         screen.as_str(),
+        temperature.as_str(),
     ];
-    let line_gap = (row_h.saturating_sub(48) / 4).max(20);
+    let line_gap = (row_h.saturating_sub(48) / 5).max(18);
     for (index, line) in lines.iter().filter(|line| !line.is_empty()).enumerate() {
         draw_text_fit(info, device_x + 16, row_y + 36 + index * line_gap, line, 1,
                       if index == 0 { HEALTH_TEXT } else { HEALTH_MUTED }, text_w);

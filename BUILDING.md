@@ -192,6 +192,14 @@ of the legacy PIC is unmasked, which is the setup that is proven on the
 ThinkPad; the other lines have a harmless handler in case one fires
 spuriously. Before this the desktop loop spun one core at 100% all the time.
 
+On AMD family 15h processors (the ThinkPad E555) the kernel also holds the
+lowest hardware P-state (lowest clock and voltage) while the load is under 20%
+and returns to the fastest one at 50% or more (`power.rs`, MSRs C0010061-63);
+System Health shows the processor temperature from the northbridge sensor and
+the current state. Both are skipped when the processor is not AMD family 15h
+with hardware P-states, so QEMU is unaffected and this is only verifiable on
+real hardware.
+
 ## Input
 
 The QEMU launcher enables an absolute pointer: the AOS cursor follows the
